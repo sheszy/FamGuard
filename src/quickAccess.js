@@ -5,16 +5,33 @@ const NativeLauncher = registerPlugin('FloatingLauncher');
 const enabledKey = 'famguard-floating-launcher-enabled';
 const modeKey = 'famguard-floating-launcher-mode';
 const featureActions = [
-  ['Home', '⌂', 'home'],
-  ['Locations', '⌖', 'location'],
-  ['Calendar', '▦', 'calendar'],
-  ['Fam-Dash', '♡', 'famdash'],
-  ['Community', '☏', 'community'],
-  ['Settings', '⚙', 'settings'],
-  ['SOS', '!', 'sos'],
-  ['Add event', '+', 'add-event'],
-  ['Tasks', '✓', 'tasks']
+  ['Home', 'home'],
+  ['Locations', 'location'],
+  ['Calendar', 'calendar'],
+  ['Fam-Dash', 'famdash'],
+  ['Community', 'community'],
+  ['Settings', 'settings'],
+  ['SOS', 'sos'],
+  ['Add event', 'add-event'],
+  ['Tasks', 'tasks']
 ];
+
+const featureIcons = {
+  home: '<path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-6v-7h-4v7H4a1 1 0 0 1-1-1V10Z"/>',
+  location: '<path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/>',
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/>',
+  famdash: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>',
+  community: '<path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8A8.5 8.5 0 0 1 8.7 3.9a8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.4.8l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.4-.8l-1.7.7-1.4-2.4 1.4-1.1a7 7 0 0 1 0-1.7l-1.4-1.1 1.4-2.4 1.7.7a8 8 0 0 1 1.4-.8l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.4.8l1.7-.7 1.4 2.4-1.4 1.1a7 7 0 0 1 0 1.6Z"/>',
+  sos: '<path d="M12 9v4m0 4h.01M10.3 3.9 2.7 17a2 2 0 0 0 1.7 3h15.2a2 2 0 0 0 1.7-3l-7.6-13.1a2 2 0 0 0-3.4 0Z"/>',
+  'add-event': '<path d="M12 5v14m-7-7h14"/>',
+  tasks: '<path d="m5 12 4 4L19 6"/>',
+  close: '<path d="m18 6-12 12M6 6l12 12"/>'
+};
+
+function iconMarkup(feature) {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${featureIcons[feature]}</svg>`;
+}
 
 function safeGet(key, fallback) {
   try {
@@ -33,21 +50,27 @@ function safeSet(key, value) {
 }
 
 function createHomeCalendarDrawer() {
-  const home = document.getElementById('view-home');
-  const homeHeading = home?.querySelector('.page-heading');
+  const sourceViews = ['home', 'location', 'famdash', 'community']
+    .map(name => document.getElementById(`view-${name}`))
+    .filter(Boolean);
   const calendar = document.getElementById('view-calendar');
   const topbar = document.querySelector('.topbar');
   const topActions = document.querySelector('.top-actions');
-  if (!home || !homeHeading || !calendar || !topbar || !topActions) return;
+  if (!sourceViews.length || !calendar || !topbar || !topActions) return;
 
   document.querySelector('.mobile-nav [data-view="calendar"]')?.remove();
 
-  const homeHandle = document.createElement('button');
-  homeHandle.className = 'home-calendar-handle';
-  homeHandle.type = 'button';
-  homeHandle.setAttribute('aria-label', 'Open family calendar');
-  homeHandle.innerHTML = '<span class="home-calendar-grip" aria-hidden="true"></span><span>Pull down for family calendar</span><span aria-hidden="true">⌄</span>';
-  home.insertBefore(homeHandle, homeHeading);
+  const handles = sourceViews.map(view => {
+    const heading = view.querySelector('.page-heading');
+    if (!heading) return null;
+    const handle = document.createElement('button');
+    handle.className = 'home-calendar-handle';
+    handle.type = 'button';
+    handle.setAttribute('aria-label', 'Open family calendar');
+    handle.innerHTML = '<span class="home-calendar-grip" aria-hidden="true"></span><span>Pull down for family calendar</span><span aria-hidden="true">⌄</span>';
+    view.insertBefore(handle, heading);
+    return handle;
+  }).filter(Boolean);
 
   const topButton = document.createElement('button');
   topButton.className = 'icon-button home-calendar-top-button';
@@ -79,6 +102,7 @@ function createHomeCalendarDrawer() {
   const pullHandle = controls.querySelector('.calendar-overlay-grab');
   const mobileNav = document.querySelector('.mobile-nav');
   let previouslyFocused = null;
+  let backgroundView = null;
   let calendarWasActive = false;
   let closeTimer = null;
   let pull = null;
@@ -88,6 +112,7 @@ function createHomeCalendarDrawer() {
       if (calendar.classList.contains('calendar-overlay-open')) return;
       window.clearTimeout(closeTimer);
       calendarWasActive = calendar.classList.contains('active');
+      backgroundView = document.querySelector('.view.active');
       previouslyFocused = document.activeElement;
       backdrop.hidden = false;
       backdrop.classList.add('is-visible');
@@ -99,7 +124,7 @@ function createHomeCalendarDrawer() {
       calendar.setAttribute('aria-label', 'Family calendar');
       calendar.setAttribute('aria-hidden', 'false');
       topButton.setAttribute('aria-expanded', 'true');
-      home.inert = true;
+      if (backgroundView && backgroundView !== calendar) backgroundView.inert = true;
       topbar.inert = true;
       if (mobileNav) mobileNav.inert = true;
       closeButton.focus();
@@ -116,7 +141,8 @@ function createHomeCalendarDrawer() {
     calendar.removeAttribute('aria-label');
     calendar.removeAttribute('aria-hidden');
     topButton.setAttribute('aria-expanded', 'false');
-    home.inert = false;
+    if (backgroundView && backgroundView !== calendar) backgroundView.inert = false;
+    backgroundView = null;
     topbar.inert = false;
     if (mobileNav) mobileNav.inert = false;
     previouslyFocused?.focus();
@@ -148,10 +174,10 @@ function createHomeCalendarDrawer() {
   });
   document.addEventListener('pointercancel', () => { pull = null; });
   beginPull(topbar, 'down', true);
-  beginPull(homeHandle, 'down', false);
+  handles.forEach(handle => beginPull(handle, 'down', false));
   beginPull(pullHandle, 'up', false);
 
-  homeHandle.addEventListener('click', () => setOverlayOpen(true));
+  handles.forEach(handle => handle.addEventListener('click', () => setOverlayOpen(true)));
   topButton.addEventListener('click', () => setOverlayOpen(!calendar.classList.contains('calendar-overlay-open')));
   closeButton.addEventListener('click', () => setOverlayOpen(false));
   backdrop.addEventListener('click', () => setOverlayOpen(false));
@@ -181,24 +207,31 @@ function createFloatingLauncher() {
   root.hidden = true;
   root.innerHTML = `
     <div class="floating-launcher-panel" hidden></div>
-    <button class="floating-launcher-trigger" type="button" aria-label="Open FamGuard quick launcher" aria-expanded="false">FG</button>`;
+    <button class="floating-launcher-trigger" type="button" aria-label="Open FamGuard quick launcher" aria-expanded="false"><img src="/famguard-icon.png" alt=""></button>`;
   document.body.append(root);
+  const miniRoot = document.createElement('div');
+  miniRoot.className = 'floating-mini-root';
+  miniRoot.hidden = true;
+  document.body.append(miniRoot);
   const panel = root.querySelector('.floating-launcher-panel');
   const trigger = root.querySelector('.floating-launcher-trigger');
   const toggle = document.getElementById('floating-launcher-toggle');
   const modeSelect = document.getElementById('floating-launcher-mode');
   const status = document.getElementById('floating-launcher-status');
   let mode = safeGet(modeKey, 'drawer');
+  let menuCloseTimer = null;
+  let miniCloseTimer = null;
 
   function renderPanel() {
     panel.dataset.mode = mode;
     panel.replaceChildren();
-    featureActions.forEach(([label, icon, feature]) => {
+    featureActions.forEach(([label, feature]) => {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'floating-launcher-action';
       const symbol = document.createElement('span');
-      symbol.textContent = icon;
+      symbol.className = 'floating-launcher-icon';
+      symbol.innerHTML = iconMarkup(feature);
       const text = document.createElement('span');
       text.textContent = label;
       button.append(symbol, text);
@@ -208,8 +241,124 @@ function createFloatingLauncher() {
   }
 
   function setOpen(open) {
-    panel.hidden = !open;
+    window.clearTimeout(menuCloseTimer);
+    if (open) {
+      panel.hidden = false;
+      requestAnimationFrame(() => panel.classList.add('is-open'));
+    } else {
+      panel.classList.remove('is-open');
+      menuCloseTimer = window.setTimeout(() => { panel.hidden = true; }, 200);
+    }
     trigger.setAttribute('aria-expanded', String(open));
+  }
+
+  function closeMiniApp() {
+    if (miniRoot.hidden) return;
+    miniRoot.classList.remove('is-open');
+    miniCloseTimer = window.setTimeout(() => {
+      miniRoot.hidden = true;
+      miniRoot.replaceChildren();
+    }, 220);
+  }
+
+  function openMiniApp(feature) {
+    window.clearTimeout(miniCloseTimer);
+    miniRoot.replaceChildren();
+    const backdrop = document.createElement('button');
+    backdrop.className = 'floating-mini-backdrop';
+    backdrop.type = 'button';
+    backdrop.setAttribute('aria-label', 'Close FamGuard mini app');
+    const card = document.createElement('section');
+    card.className = 'floating-mini-card';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    const label = featureActions.find(([, key]) => key === feature)?.[0] || 'FamGuard';
+    card.innerHTML = `
+      <header class="floating-mini-heading">
+        <span class="floating-mini-mark">${iconMarkup(feature === 'add-event' ? 'calendar' : feature === 'tasks' ? 'settings' : feature)}</span>
+        <strong>${label}</strong>
+        <button class="floating-mini-close" type="button" aria-label="Close mini app">${iconMarkup('close')}</button>
+      </header>
+      <div class="floating-mini-body"></div>`;
+    const body = card.querySelector('.floating-mini-body');
+    if (feature === 'sos') {
+      body.innerHTML = '<p class="floating-mini-copy">Start the FamGuard family SOS flow without leaving the screen you are using.</p><button class="btn-danger floating-mini-sos" type="button">Start SOS flow</button>';
+      body.querySelector('.floating-mini-sos').addEventListener('click', () => {
+        document.getElementById('sos-button')?.click();
+      });
+    } else {
+      const viewName = feature === 'tasks' ? 'settings' : feature === 'add-event' ? 'calendar' : feature;
+      const source = document.getElementById(`view-${viewName}`);
+      if (!source) return;
+      const copy = source.cloneNode(true);
+      copy.classList.remove('view', 'active');
+      copy.classList.add('floating-mini-content');
+      const sourceActions = Array.from(source.querySelectorAll('button,a,input,select,textarea,form'));
+      const copiedActions = Array.from(copy.querySelectorAll('button,a,input,select,textarea,form'));
+      copiedActions.forEach((element, index) => {
+        element.dataset.miniAction = String(index);
+        const sourceId = element.id;
+        if (sourceId) element.dataset.miniSourceId = sourceId;
+      });
+      copy.querySelectorAll('[id]').forEach(element => element.removeAttribute('id'));
+      copy.querySelectorAll('label[for]').forEach(labelElement => labelElement.removeAttribute('for'));
+      const sourceFields = Array.from(source.querySelectorAll('input,select,textarea'));
+      const copiedFields = Array.from(copy.querySelectorAll('input,select,textarea'));
+      copiedFields.forEach((field, index) => {
+        const original = sourceFields[index];
+        field.dataset.miniField = String(index);
+        if (original instanceof HTMLInputElement) {
+          field.value = original.value;
+          if (field instanceof HTMLInputElement) field.checked = original.checked;
+        } else if (original instanceof HTMLSelectElement) {
+          field.value = original.value;
+        } else if (original instanceof HTMLTextAreaElement) {
+          field.value = original.value;
+        }
+      });
+      body.append(copy);
+      body.addEventListener('input', event => {
+        const field = event.target.closest('[data-mini-field]');
+        if (!field) return;
+        const original = sourceFields[Number(field.dataset.miniField)];
+        if (original instanceof HTMLInputElement && field instanceof HTMLInputElement) original.value = field.value;
+        if (original instanceof HTMLTextAreaElement && field instanceof HTMLTextAreaElement) original.value = field.value;
+      });
+      body.addEventListener('change', event => {
+        const field = event.target.closest('[data-mini-field]');
+        if (!field) return;
+        const original = sourceFields[Number(field.dataset.miniField)];
+        if (original instanceof HTMLInputElement && field instanceof HTMLInputElement) {
+          original.checked = field.checked;
+          original.value = field.value;
+          original.dispatchEvent(new Event('change', { bubbles: true }));
+        } else if (original instanceof HTMLSelectElement && field instanceof HTMLSelectElement) {
+          original.value = field.value;
+          original.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      });
+      body.addEventListener('click', event => {
+        const copied = event.target.closest('[data-mini-action]');
+        if (!copied) return;
+        if (copied instanceof HTMLInputElement || copied instanceof HTMLSelectElement || copied instanceof HTMLTextAreaElement) return;
+        event.preventDefault();
+        const original = sourceActions[Number(copied.dataset.miniAction)];
+        if (!original) return;
+        if (original instanceof HTMLFormElement) {
+          const submitter = original.querySelector('button[type="submit"],input[type="submit"]');
+          if (submitter) submitter.click();
+          else original.requestSubmit();
+        } else if (!(original instanceof HTMLInputElement || original instanceof HTMLSelectElement || original instanceof HTMLTextAreaElement)) {
+          original.click();
+        }
+      });
+    }
+    miniRoot.append(backdrop, card);
+    miniRoot.hidden = false;
+    requestAnimationFrame(() => miniRoot.classList.add('is-open'));
+    backdrop.addEventListener('click', closeMiniApp);
+    card.querySelector('.floating-mini-close').addEventListener('click', closeMiniApp);
+    card.querySelector('.floating-mini-close').focus();
   }
 
   modeSelect.value = mode;
@@ -266,6 +415,7 @@ function createFloatingLauncher() {
 
   let dragStart = null;
   trigger.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button !== 0) return;
     dragStart = { x: event.clientX, y: event.clientY, left: root.offsetLeft, top: root.offsetTop };
     trigger.setPointerCapture(event.pointerId);
   });
@@ -273,7 +423,7 @@ function createFloatingLauncher() {
     if (!dragStart) return;
     const dx = event.clientX - dragStart.x;
     const dy = event.clientY - dragStart.y;
-    if (Math.abs(dx) + Math.abs(dy) < 8) return;
+    if (Math.hypot(dx, dy) < 8) return;
     dragged = true;
     root.style.left = `${Math.max(0, Math.min(window.innerWidth - 54, dragStart.left + dx))}px`;
     root.style.top = `${Math.max(8, Math.min(window.innerHeight - 62, dragStart.top + dy))}px`;
@@ -284,41 +434,23 @@ function createFloatingLauncher() {
     if (!dragStart) return;
     if (root.style.left) {
       const nearLeft = root.offsetLeft < window.innerWidth / 2;
-      root.style.left = nearLeft ? '0px' : 'auto';
+      root.style.left = nearLeft ? '8px' : 'auto';
       root.style.right = nearLeft ? 'auto' : '0px';
+      root.classList.add('is-snapping');
+      window.setTimeout(() => root.classList.remove('is-snapping'), 250);
     }
     dragStart = null;
     window.setTimeout(() => { dragged = false; }, 0);
   });
-
-  window.addEventListener('focus', async () => {
-    if (!Capacitor.isNativePlatform()) return;
-    try {
-      const result = await NativeLauncher.getPendingFeature();
-      if (result.feature) openFeature(result.feature);
-    } catch (error) {
-      window.toast(`The Android launcher action could not be opened: ${error instanceof Error ? error.message : String(error)}`);
-    }
+  trigger.addEventListener('pointercancel', () => { dragStart = null; });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeMiniApp();
   });
-  if (Capacitor.isNativePlatform()) {
-    NativeLauncher.getPendingFeature().then(result => {
-      if (result.feature) openFeature(result.feature);
-    }).catch(error => {
-      window.toast(`The Android launcher action could not be opened: ${error instanceof Error ? error.message : String(error)}`);
-    });
-  }
-}
 
-function openFeature(feature) {
-  const view = feature === 'tasks' ? 'settings' : feature === 'add-event' ? 'calendar' : feature;
-  if (['home', 'location', 'calendar', 'famdash', 'community', 'settings'].includes(view)) {
-    document.querySelector(`[data-view="${view}"]`)?.click();
+  function openFeature(feature) {
+    setOpen(false);
+    openMiniApp(feature);
   }
-  if (feature === 'sos') document.getElementById('sos-button')?.click();
-  if (feature === 'add-event') setTimeout(() => document.getElementById('add-event')?.click(), 0);
-  if (feature === 'tasks') setTimeout(() => document.getElementById('task-form')?.scrollIntoView({ behavior: 'smooth' }), 0);
-  document.querySelector('.floating-launcher-trigger')?.setAttribute('aria-expanded', 'false');
-  document.querySelector('.floating-launcher-panel')?.setAttribute('hidden', '');
 }
 
 createHomeCalendarDrawer();

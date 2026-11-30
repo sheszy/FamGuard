@@ -1664,20 +1664,8 @@ customSoundFile.addEventListener('change', () => {
   reader.readAsDataURL(file);
 });
 
-let installPrompt;
 window.addEventListener('beforeinstallprompt', event => {
   event.preventDefault();
-  installPrompt = event;
-});
-
-document.getElementById('install-app').addEventListener('click', async () => {
-  if (!installPrompt) {
-    window.toast('Use your browser menu and choose “Add to Home Screen” or “Install app”.');
-    return;
-  }
-  installPrompt.prompt();
-  await installPrompt.userChoice;
-  installPrompt = null;
 });
 
 document.getElementById('sos-button').addEventListener('click', sendSos);
