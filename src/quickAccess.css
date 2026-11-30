@@ -174,8 +174,8 @@ header.topbar .topbar-brand { touch-action: pan-x; }
   position: relative;
   z-index: 1;
   display: flex;
-  width: min(720px, 100%);
-  max-height: min(82vh, 780px);
+  width: min(560px, 100%);
+  max-height: min(82vh, 700px);
   flex-direction: column;
   overflow: hidden;
   border: 1px solid #fecdd3;
@@ -224,6 +224,30 @@ header.topbar .topbar-brand { touch-action: pan-x; }
 .floating-mini-content .calendar-layout,
 .floating-mini-content .settings-grid { min-width: 0; }
 .floating-mini-content iframe { max-width: 100%; }
+#overlay-root .backdrop { z-index: 90; }
+.floating-mini-content .page-heading { margin-bottom: 14px; }
+.floating-mini-content .home-grid,
+.floating-mini-content .map-layout,
+.floating-mini-content .calendar-layout,
+.floating-mini-content .dash-grid,
+.floating-mini-content .chat-layout,
+.floating-mini-content .settings-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.floating-mini-content .card { box-shadow: none; }
+.floating-mini-home .home-grid,
+.floating-mini-tasks .home-grid { display: block; }
+.floating-mini-home .home-main > .welcome { display: none; }
+.floating-mini-home .home-side > :not(.home-task-controls),
+.floating-mini-tasks .home-main,
+.floating-mini-tasks .home-side > :not(.home-task-controls) { display: none; }
+.floating-mini-location .map-container,
+.floating-mini-calendar .calendar-layout > .card:first-child,
+.floating-mini-add-event .calendar-layout > .card:first-child,
+.floating-mini-community .community-note { display: none; }
+.floating-mini-settings .settings-grid { grid-template-columns: minmax(0, 1fr); }
+.floating-mini-content .map,
+.floating-mini-content .calendar-grid { min-height: 0; }
+.floating-mini-content .task-item { flex-wrap: wrap; }
+.floating-mini-content .calendar-event-actions { display: flex; flex-wrap: wrap; }
 @media (max-width: 760px) { body .mobile-nav { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 @media (max-width: 520px) {
   .floating-launcher { right: 12px; bottom: calc(80px + env(safe-area-inset-bottom)); }

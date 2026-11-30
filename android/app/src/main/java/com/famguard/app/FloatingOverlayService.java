@@ -15,6 +15,7 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.provider.Settings;
@@ -27,6 +28,7 @@ import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -34,6 +36,9 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 
@@ -44,6 +49,7 @@ public class FloatingOverlayService extends Service {
     static final String PREF_PENDING_FEATURE = "pending_feature";
     static final String ACTION_UPDATE_MODE = "com.famguard.app.UPDATE_FLOATING_MODE";
     private static final String CHANNEL_ID = "famguard_floating_launcher";
+    private static final String PREF_QUICK_TASKS = "quick_tasks";
     private static final int NOTIFICATION_ID = 6104;
     private static final int COLOR_DARK = Color.rgb(136, 19, 55);
     private static final int COLOR_ACCENT = Color.rgb(190, 18, 60);
@@ -429,17 +435,19 @@ public class FloatingOverlayService extends Service {
     }
 
     private void populateMiniContent(String feature, LinearLayout content) {
-        String description;
         switch (feature) {
             case "home":
-                description = "A compact view of your family's day. Your current screen stays open behind this window.";
-                break;
+                addSummary(content, "Today's family overview");
+                addQuickTasks(content);
+                addMiniButton(content, "Open Home in FamGuard", () -> launchFeatureInApp("home"));
+                return;
             case "location":
-                description = "Location sharing is controlled by your FamGuard privacy settings.";
-                break;
+                addSummary(content, "Review and change this device's private location settings in FamGuard.");
+                addMiniButton(content, "Manage Locations", () -> launchFeatureInApp("location"));
+                return;
             case "calendar":
             case "add-event":
-                description = "Save a private event draft without leaving the app you are using.";
+                addSummary(content, "Create a date draft here, then open FamGuard to add it to your family calendar.");
                 android.content.SharedPreferences drafts = getSharedPreferences(PREFS, MODE_PRIVATE);
                 EditText eventTitle = addField(content, "Event title", "Add a family event", false);
                 eventTitle.setText(drafts.getString("event_draft_title", ""));
@@ -457,12 +465,14 @@ public class FloatingOverlayService extends Service {
                         .apply();
                     Toast.makeText(this, "Draft saved on this device. Open FamGuard to add it to your family calendar.", Toast.LENGTH_LONG).show();
                 });
+                addMiniButton(content, "Open Add a family date", () -> launchFeatureInApp("add-event"));
                 return;
             case "famdash":
-                description = "Family profiles and connection details remain protected in FamGuard.";
-                break;
+                addSummary(content, "View your private profile, connected family, and pending connection requests.");
+                addMiniButton(content, "Open Fam-Dash", () -> launchFeatureInApp("famdash"));
+                return;
             case "community":
-                description = "Save a private post draft here. Publishing still uses your signed-in FamGuard session.";
+                addSummary(content, "Save a post draft on this device or open the signed-in FamGuard composer to share it.");
                 android.content.SharedPreferences postDrafts = getSharedPreferences(PREFS, MODE_PRIVATE);
                 EditText postDraft = addField(content, "Your post", "Write a note for your community", true);
                 postDraft.setText(postDrafts.getString("community_draft", ""));
@@ -471,30 +481,137 @@ public class FloatingOverlayService extends Service {
                     postDrafts.edit().putString("community_draft", text).apply();
                     Toast.makeText(this, "Post draft saved on this device.", Toast.LENGTH_SHORT).show();
                 });
+                addMiniButton(content, "Write a post in FamGuard", () -> launchFeatureInApp("community"));
                 return;
             case "settings":
+                addSummary(content, "Choose how the FamGuard floating launcher opens.");
+                addMiniButton(content, "Switch launcher layout", this::toggleLauncherMode);
+                addMiniButton(content, "Open Settings in FamGuard", () -> launchFeatureInApp("settings"));
+                return;
             case "tasks":
-                description = "Launcher preferences and family tasks are managed in FamGuard Settings.";
-                break;
+                addSummary(content, "Manage your daily checklist on the Home screen.");
+                addMiniButton(content, "Open Home tasks", () -> launchFeatureInApp("tasks"));
+                return;
             case "sos":
-                description = "Review and send a family SOS from FamGuard so the alert is verified and delivered to your family.";
-                break;
+                addSummary(content, "Open the verified SOS flow to choose recipients and confirm before sending an alert.");
+                addMiniButton(content, "Start secure SOS flow", () -> launchFeatureInApp("sos"));
+                return;
             default:
-                description = "Your FamGuard feature is available in this compact window.";
+                addSummary(content, "Open FamGuard to use this feature.");
+                addMiniButton(content, "Open in FamGuard", () -> launchFeatureInApp(feature));
         }
+    }
+
+    private void addSummary(LinearLayout content, String text) {
         TextView summary = new TextView(this);
-        summary.setText(description);
+        summary.setText(text);
         summary.setTextColor(COLOR_DARK);
         summary.setTextSize(14);
         summary.setPadding(0, dp(4), 0, dp(12));
         content.addView(summary);
-        if ("location".equals(feature)) {
-            TextView privacy = new TextView(this);
-            privacy.setText("Sharing stays off unless you enable it for accepted family members.");
-            privacy.setTextColor(COLOR_ACCENT);
-            privacy.setTextSize(12);
-            content.addView(privacy);
+    }
+
+    private void addQuickTasks(LinearLayout content) {
+        addSummary(content, "Quick tasks · saved on this device");
+        EditText taskInput = addField(content, "New task", "What needs doing today?", false);
+        addMiniButton(content, "Add task", () -> {
+            String title = taskInput.getText().toString().trim();
+            if (title.isEmpty()) {
+                Toast.makeText(this, "Enter a task before adding it.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            JSONArray tasks = readQuickTasks();
+            JSONObject task = new JSONObject();
+            try {
+                task.put("title", title);
+                task.put("done", false);
+                tasks.put(task);
+            } catch (JSONException error) {
+                Toast.makeText(this, "The task could not be added.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            saveQuickTasks(tasks);
+            showFeatureWindow("home");
+        });
+
+        JSONArray tasks = readQuickTasks();
+        if (tasks.length() == 0) {
+            addSummary(content, "No quick tasks yet. Add one above or open FamGuard for your synced task list.");
+            return;
         }
+        for (int index = 0; index < tasks.length(); index++) {
+            JSONObject task = tasks.optJSONObject(index);
+            if (task == null) continue;
+            final int taskIndex = index;
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            CheckBox checkBox = new CheckBox(this);
+            checkBox.setText(task.optString("title"));
+            checkBox.setTextColor(COLOR_DARK);
+            checkBox.setTextSize(13);
+            checkBox.setChecked(task.optBoolean("done"));
+            row.addView(checkBox, new LinearLayout.LayoutParams(0, -2, 1f));
+            Button remove = new Button(this);
+            remove.setAllCaps(false);
+            remove.setText("Remove");
+            remove.setTextSize(10);
+            row.addView(remove, new LinearLayout.LayoutParams(-2, dp(42)));
+            content.addView(row);
+            checkBox.setOnCheckedChangeListener((button, checked) -> updateQuickTask(taskIndex, "done", checked));
+            remove.setOnClickListener(view -> {
+                JSONArray currentTasks = readQuickTasks();
+                if (taskIndex < currentTasks.length()) {
+                    currentTasks.remove(taskIndex);
+                    saveQuickTasks(currentTasks);
+                    showFeatureWindow("home");
+                }
+            });
+        }
+    }
+
+    private JSONArray readQuickTasks() {
+        try {
+            return new JSONArray(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_QUICK_TASKS, "[]"));
+        } catch (JSONException error) {
+            Toast.makeText(this, "Saved quick tasks could not be read.", Toast.LENGTH_SHORT).show();
+            return new JSONArray();
+        }
+    }
+
+    private void updateQuickTask(int index, String key, boolean value) {
+        JSONArray tasks = readQuickTasks();
+        JSONObject task = tasks.optJSONObject(index);
+        if (task == null) return;
+        try {
+            task.put(key, value);
+        } catch (JSONException error) {
+            Toast.makeText(this, "The task could not be updated.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        saveQuickTasks(tasks);
+    }
+
+    private void saveQuickTasks(JSONArray tasks) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_QUICK_TASKS, tasks.toString()).apply();
+    }
+
+    private void toggleLauncherMode() {
+        mode = "grid".equals(mode) ? "drawer" : "grid";
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_MODE, mode).apply();
+        if (launcher != null) {
+            setExpanded(false);
+            buildActionsPanel();
+            updateLauncherSize();
+        }
+        showFeatureWindow("settings");
+    }
+
+    private void launchFeatureInApp(String feature) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_PENDING_FEATURE, feature).apply();
+        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("com.famguard.app://feature/" + feature), this, MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        startActivity(intent);
+        dismissMiniWindow(true);
     }
 
     private EditText addField(LinearLayout content, String label, String hint, boolean multiline) {

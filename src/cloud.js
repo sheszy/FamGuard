@@ -6,17 +6,20 @@ import { Browser } from '@capacitor/browser';
 import { Capacitor } from '@capacitor/core';
 
 if (Capacitor.isNativePlatform() && supabase) {
-  void App.addListener('appUrlOpen', async ({ url }) => {
-    let callback;
+  const handledOAuthCallbacks = new Set();
+  const handleOAuthCallback = async url => {
+    let callbackUrl;
     try {
-      callback = new URL(url);
+      callbackUrl = new URL(url);
     } catch {
       return;
     }
-    if (callback.protocol !== 'com.famguard.app:' || callback.hostname !== 'callback') return;
+    if (callbackUrl.protocol !== 'com.famguard.app:' || callbackUrl.hostname !== 'callback') return;
+    if (handledOAuthCallbacks.has(url)) return;
+    handledOAuthCallbacks.add(url);
 
-    const code = callback.searchParams.get('code');
-    const oauthError = callback.searchParams.get('error_description');
+    const code = callbackUrl.searchParams.get('code');
+    const oauthError = callbackUrl.searchParams.get('error_description') || callbackUrl.searchParams.get('error');
     try {
       if (oauthError) throw new Error(oauthError);
       if (!code) throw new Error('The Google sign-in callback did not include an authorization code.');
@@ -31,6 +34,13 @@ if (Capacitor.isNativePlatform() && supabase) {
         window.toast(`The sign-in browser could not be closed: ${error instanceof Error ? error.message : String(error)}`);
       });
     }
+  };
+
+  void App.addListener('appUrlOpen', ({ url }) => handleOAuthCallback(url));
+  void App.getLaunchUrl().then(launch => {
+    if (launch?.url) return handleOAuthCallback(launch.url);
+  }).catch(error => {
+    window.toast(`The Google sign-in callback could not be checked: ${error instanceof Error ? error.message : String(error)}`);
   });
 }
 

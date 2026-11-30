@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { App } from '@capacitor/app';
 import './quickAccess.css';
 
 const NativeLauncher = registerPlugin('FloatingLauncher');
@@ -28,6 +29,35 @@ const featureIcons = {
   tasks: '<path d="m5 12 4 4L19 6"/>',
   close: '<path d="m18 6-12 12M6 6l12 12"/>'
 };
+
+function addModalEscapeHandler() {
+  const overlayRoot = document.getElementById('overlay-root');
+  if (!overlayRoot) return;
+
+  overlayRoot.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    event.stopPropagation();
+    overlayRoot.querySelector('.modal-close')?.click();
+  });
+}
+
+async function openPendingNativeFeature() {
+  if (!Capacitor.isNativePlatform()) return;
+  try {
+    const { feature } = await NativeLauncher.getPendingFeature();
+    if (!feature) return;
+    const target = feature === 'tasks' ? 'home' : feature === 'add-event' ? 'calendar' : feature;
+    document.querySelector(`[data-view="${target}"]`)?.click();
+    requestAnimationFrame(() => {
+      if (feature === 'add-event') document.getElementById('add-event')?.click();
+      if (feature === 'sos') document.getElementById('sos-button')?.click();
+      if (feature === 'community') document.getElementById('new-post')?.click();
+      if (feature === 'tasks') document.getElementById('new-task')?.focus();
+    });
+  } catch (error) {
+    window.toast(`The selected FamGuard feature could not be opened: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 
 function iconMarkup(feature) {
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${featureIcons[feature]}</svg>`;
@@ -270,6 +300,7 @@ function createFloatingLauncher() {
     backdrop.setAttribute('aria-label', 'Close FamGuard mini app');
     const card = document.createElement('section');
     card.className = 'floating-mini-card';
+    card.dataset.feature = feature;
     card.setAttribute('role', 'dialog');
     card.setAttribute('aria-modal', 'true');
     const label = featureActions.find(([, key]) => key === feature)?.[0] || 'FamGuard';
@@ -287,12 +318,12 @@ function createFloatingLauncher() {
         document.getElementById('sos-button')?.click();
       });
     } else {
-      const viewName = feature === 'tasks' ? 'settings' : feature === 'add-event' ? 'calendar' : feature;
+      const viewName = feature === 'tasks' ? 'home' : feature === 'add-event' ? 'calendar' : feature;
       const source = document.getElementById(`view-${viewName}`);
       if (!source) return;
       const copy = source.cloneNode(true);
       copy.classList.remove('view', 'active');
-      copy.classList.add('floating-mini-content');
+      copy.classList.add('floating-mini-content', `floating-mini-${feature}`);
       const sourceActions = Array.from(source.querySelectorAll('button,a,input,select,textarea,form'));
       const copiedActions = Array.from(copy.querySelectorAll('button,a,input,select,textarea,form'));
       copiedActions.forEach((element, index) => {
@@ -456,3 +487,25 @@ function createFloatingLauncher() {
 createHomeCalendarDrawer();
 createLauncherSettings();
 createFloatingLauncher();
+addModalEscapeHandler();
+
+if (Capacitor.isNativePlatform()) {
+  void openPendingNativeFeature();
+  void App.addListener('appUrlOpen', ({ url }) => {
+    try {
+      const link = new URL(url);
+      if (link.protocol === 'com.famguard.app:' && link.hostname === 'feature') {
+        void openPendingNativeFeature();
+      }
+    } catch (error) {
+      window.toast(`The launcher shortcut link was invalid: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }).catch(error => {
+    window.toast(`FamGuard could not listen for launcher shortcuts: ${error instanceof Error ? error.message : String(error)}`);
+  });
+  void App.addListener('appStateChange', ({ isActive }) => {
+    if (isActive) void openPendingNativeFeature();
+  }).catch(error => {
+    window.toast(`FamGuard could not listen for launcher shortcuts: ${error instanceof Error ? error.message : String(error)}`);
+  });
+}
