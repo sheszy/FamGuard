@@ -1,6 +1,7 @@
 package com.famguard.app;
 
 import android.animation.ValueAnimator;
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -9,6 +10,9 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
+import android.content.pm.PackageManager;
+import android.location.Location;
+import android.location.LocationManager;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -17,7 +21,9 @@ import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
@@ -33,9 +39,26 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.GridLayout;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.ArrayAdapter;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.List;
+import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -47,9 +70,10 @@ public class FloatingOverlayService extends Service {
     static final String PREF_ENABLED = "enabled";
     static final String PREF_MODE = "mode";
     static final String PREF_PENDING_FEATURE = "pending_feature";
+    static final String PREF_OVERLAY_STATE = "overlay_state";
     static final String ACTION_UPDATE_MODE = "com.famguard.app.UPDATE_FLOATING_MODE";
+    static final String ACTION_UPDATE_STATE = "com.famguard.app.UPDATE_FLOATING_STATE";
     private static final String CHANNEL_ID = "famguard_floating_launcher";
-    private static final String PREF_QUICK_TASKS = "quick_tasks";
     private static final int NOTIFICATION_ID = 6104;
     private static final int COLOR_DARK = Color.rgb(136, 19, 55);
     private static final int COLOR_ACCENT = Color.rgb(190, 18, 60);
@@ -67,6 +91,8 @@ public class FloatingOverlayService extends Service {
         {"Add event", "add-event"},
         {"Tasks", "tasks"}
     };
+    private final ExecutorService overlayRequests = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private WindowManager windowManager;
     private WindowManager.LayoutParams layoutParams;
@@ -79,6 +105,7 @@ public class FloatingOverlayService extends Service {
     private boolean expanded;
     private boolean snappedLeft;
     private String mode = "drawer";
+    private String activeFeature;
 
     @Override
     public void onCreate() {
@@ -103,6 +130,8 @@ public class FloatingOverlayService extends Service {
             setExpanded(false);
             buildActionsPanel();
             updateLauncherSize();
+        } else if (ACTION_UPDATE_STATE.equals(intent == null ? null : intent.getAction())) {
+            if (activeFeature != null) showFeatureWindow(activeFeature);
         }
         return START_STICKY;
     }
@@ -350,6 +379,7 @@ public class FloatingOverlayService extends Service {
     private void showFeatureWindow(String feature) {
         setExpanded(false);
         dismissMiniWindow(false);
+        activeFeature = feature;
         String title = featureLabel(feature);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -437,68 +467,32 @@ public class FloatingOverlayService extends Service {
     private void populateMiniContent(String feature, LinearLayout content) {
         switch (feature) {
             case "home":
-                addSummary(content, "Today's family overview");
-                addQuickTasks(content);
-                addMiniButton(content, "Open Home in FamGuard", () -> launchFeatureInApp("home"));
+                addHomeSummary(content);
+                addTasks(content);
                 return;
             case "location":
-                addSummary(content, "Review and change this device's private location settings in FamGuard.");
-                addMiniButton(content, "Manage Locations", () -> launchFeatureInApp("location"));
+                addLocations(content);
                 return;
             case "calendar":
             case "add-event":
-                addSummary(content, "Create a date draft here, then open FamGuard to add it to your family calendar.");
-                android.content.SharedPreferences drafts = getSharedPreferences(PREFS, MODE_PRIVATE);
-                EditText eventTitle = addField(content, "Event title", "Add a family event", false);
-                eventTitle.setText(drafts.getString("event_draft_title", ""));
-                EditText eventDate = addField(content, "Date", "YYYY-MM-DD", false);
-                eventDate.setText(drafts.getString("event_draft_date", ""));
-                addMiniButton(content, "Save draft", () -> {
-                    String title = eventTitle.getText().toString().trim();
-                    if (title.isEmpty()) {
-                        Toast.makeText(this, "Enter an event title before saving the draft.", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    drafts.edit()
-                        .putString("event_draft_title", title)
-                        .putString("event_draft_date", eventDate.getText().toString().trim())
-                        .apply();
-                    Toast.makeText(this, "Draft saved on this device. Open FamGuard to add it to your family calendar.", Toast.LENGTH_LONG).show();
-                });
-                addMiniButton(content, "Open Add a family date", () -> launchFeatureInApp("add-event"));
+                addCalendar(content, feature.equals("add-event"));
                 return;
             case "famdash":
-                addSummary(content, "View your private profile, connected family, and pending connection requests.");
-                addMiniButton(content, "Open Fam-Dash", () -> launchFeatureInApp("famdash"));
+                addFamilyDashboard(content);
                 return;
             case "community":
-                addSummary(content, "Save a post draft on this device or open the signed-in FamGuard composer to share it.");
-                android.content.SharedPreferences postDrafts = getSharedPreferences(PREFS, MODE_PRIVATE);
-                EditText postDraft = addField(content, "Your post", "Write a note for your community", true);
-                postDraft.setText(postDrafts.getString("community_draft", ""));
-                addMiniButton(content, "Save post draft", () -> {
-                    String text = postDraft.getText().toString().trim();
-                    postDrafts.edit().putString("community_draft", text).apply();
-                    Toast.makeText(this, "Post draft saved on this device.", Toast.LENGTH_SHORT).show();
-                });
-                addMiniButton(content, "Write a post in FamGuard", () -> launchFeatureInApp("community"));
+                addCommunity(content);
                 return;
             case "settings":
-                addSummary(content, "Choose how the FamGuard floating launcher opens.");
-                addMiniButton(content, "Switch launcher layout", this::toggleLauncherMode);
-                addMiniButton(content, "Open Settings in FamGuard", () -> launchFeatureInApp("settings"));
-                return;
             case "tasks":
-                addSummary(content, "Manage your daily checklist on the Home screen.");
-                addMiniButton(content, "Open Home tasks", () -> launchFeatureInApp("tasks"));
+                if ("tasks".equals(feature)) addTasks(content);
+                else addSettings(content);
                 return;
             case "sos":
-                addSummary(content, "Open the verified SOS flow to choose recipients and confirm before sending an alert.");
-                addMiniButton(content, "Start secure SOS flow", () -> launchFeatureInApp("sos"));
+                addSos(content);
                 return;
             default:
-                addSummary(content, "Open FamGuard to use this feature.");
-                addMiniButton(content, "Open in FamGuard", () -> launchFeatureInApp(feature));
+                addSummary(content, "This FamGuard feature is not available in the floating window.");
         }
     }
 
@@ -511,107 +505,544 @@ public class FloatingOverlayService extends Service {
         content.addView(summary);
     }
 
-    private void addQuickTasks(LinearLayout content) {
-        addSummary(content, "Quick tasks · saved on this device");
-        EditText taskInput = addField(content, "New task", "What needs doing today?", false);
-        addMiniButton(content, "Add task", () -> {
-            String title = taskInput.getText().toString().trim();
-            if (title.isEmpty()) {
-                Toast.makeText(this, "Enter a task before adding it.", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            JSONArray tasks = readQuickTasks();
-            JSONObject task = new JSONObject();
-            try {
-                task.put("title", title);
-                task.put("done", false);
-                tasks.put(task);
-            } catch (JSONException error) {
-                Toast.makeText(this, "The task could not be added.", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            saveQuickTasks(tasks);
-            showFeatureWindow("home");
-        });
+    private JSONObject readOverlayState() {
+        try {
+            return new JSONObject(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_OVERLAY_STATE, "{}"));
+        } catch (JSONException error) {
+            return new JSONObject();
+        }
+    }
 
-        JSONArray tasks = readQuickTasks();
-        if (tasks.length() == 0) {
-            addSummary(content, "No quick tasks yet. Add one above or open FamGuard for your synced task list.");
+    private void saveOverlayState(JSONObject state) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_OVERLAY_STATE, state.toString()).apply();
+    }
+
+    private JSONArray stateArray(JSONObject state, String key) {
+        JSONArray values = state.optJSONArray(key);
+        return values == null ? new JSONArray() : values;
+    }
+
+    private boolean hasOverlaySession(JSONObject state) {
+        return !state.optString("userId").isEmpty()
+            && !state.optString("accessToken").isEmpty()
+            && !state.optString("apiUrl").isEmpty()
+            && !state.optString("anonKey").isEmpty();
+    }
+
+    private void addHomeSummary(LinearLayout content) {
+        JSONObject state = readOverlayState();
+        JSONObject profile = state.optJSONObject("profile");
+        addSummary(content, profile == null
+            ? "Sign in to sync your family checklist and dates."
+            : "Welcome, " + profile.optString("displayName", "FamGuard member") + " · your family tasks and dates are available below.");
+        addUpcomingEvents(content, state);
+    }
+
+    private void addTasks(LinearLayout content) {
+        JSONObject state = readOverlayState();
+        JSONArray tasks = stateArray(state, "tasks");
+        String featureToRefresh = activeFeature;
+        if (!hasOverlaySession(state)) {
+            addSummary(content, "Sign in to FamGuard once to load and update your synced task list here.");
             return;
         }
+        addSummary(content, "Your daily checklist · " + tasks.length() + " task" + (tasks.length() == 1 ? "" : "s"));
+        TextView status = addStatus(content);
         for (int index = 0; index < tasks.length(); index++) {
             JSONObject task = tasks.optJSONObject(index);
             if (task == null) continue;
-            final int taskIndex = index;
-            LinearLayout row = new LinearLayout(this);
-            row.setGravity(Gravity.CENTER_VERTICAL);
             CheckBox checkBox = new CheckBox(this);
-            checkBox.setText(task.optString("title"));
+            checkBox.setText(task.optString("title", "Task"));
             checkBox.setTextColor(COLOR_DARK);
             checkBox.setTextSize(13);
-            checkBox.setChecked(task.optBoolean("done"));
-            row.addView(checkBox, new LinearLayout.LayoutParams(0, -2, 1f));
-            Button remove = new Button(this);
-            remove.setAllCaps(false);
-            remove.setText("Remove");
-            remove.setTextSize(10);
-            row.addView(remove, new LinearLayout.LayoutParams(-2, dp(42)));
-            content.addView(row);
-            checkBox.setOnCheckedChangeListener((button, checked) -> updateQuickTask(taskIndex, "done", checked));
-            remove.setOnClickListener(view -> {
-                JSONArray currentTasks = readQuickTasks();
-                if (taskIndex < currentTasks.length()) {
-                    currentTasks.remove(taskIndex);
-                    saveQuickTasks(currentTasks);
-                    showFeatureWindow("home");
+            checkBox.setChecked(task.optBoolean("is_complete"));
+            content.addView(checkBox);
+            String taskId = task.optString("id");
+            checkBox.setOnCheckedChangeListener((button, checked) -> {
+                checkBox.setEnabled(false);
+                JSONObject patch = new JSONObject();
+                try {
+                    patch.put("is_complete", checked);
+                } catch (JSONException error) {
+                    status.setText("Could not update this task.");
+                    checkBox.setEnabled(true);
+                    return;
                 }
+                submitRest(status, "Task updated.", () -> requestSupabase("PATCH",
+                    "tasks?id=eq." + Uri.encode(taskId) + "&user_id=eq." + Uri.encode(state.optString("userId")),
+                    patch), () -> {
+                    checkBox.setEnabled(true);
+                    try {
+                        task.put("is_complete", checked);
+                    } catch (JSONException error) {
+                        status.setText("Task updated, but the floating checklist could not refresh.");
+                    }
+                    saveOverlayState(state);
+                }, () -> {
+                    checkBox.setChecked(!checked);
+                    checkBox.setEnabled(true);
+                });
             });
         }
+        EditText input = addField(content, "Quick add", "Add a task for today", false);
+        addMiniButton(content, "+ Add task", () -> {
+            String title = input.getText().toString().trim();
+            if (title.isEmpty()) {
+                status.setText("Enter a task first.");
+                return;
+            }
+            JSONObject row = new JSONObject();
+            try {
+                row.put("id", UUID.randomUUID().toString());
+                row.put("user_id", state.optString("userId"));
+                row.put("title", title);
+                row.put("is_complete", false);
+                row.put("scheduled_for", JSONObject.NULL);
+            } catch (JSONException error) {
+                status.setText("The task could not be prepared.");
+                return;
+            }
+            submitRest(status, "Task added.", () -> requestSupabase("POST", "tasks", row), () -> {
+                tasks.put(row);
+                saveOverlayState(state);
+                refreshIfFeatureOpen(featureToRefresh);
+            }, null);
+        });
     }
 
-    private JSONArray readQuickTasks() {
-        try {
-            return new JSONArray(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_QUICK_TASKS, "[]"));
-        } catch (JSONException error) {
-            Toast.makeText(this, "Saved quick tasks could not be read.", Toast.LENGTH_SHORT).show();
-            return new JSONArray();
-        }
-    }
-
-    private void updateQuickTask(int index, String key, boolean value) {
-        JSONArray tasks = readQuickTasks();
-        JSONObject task = tasks.optJSONObject(index);
-        if (task == null) return;
-        try {
-            task.put(key, value);
-        } catch (JSONException error) {
-            Toast.makeText(this, "The task could not be updated.", Toast.LENGTH_SHORT).show();
+    private void addUpcomingEvents(LinearLayout content, JSONObject state) {
+        JSONArray events = stateArray(state, "calendarEvents");
+        addSummary(content, "Upcoming family dates");
+        if (events.length() == 0) {
+            addSummary(content, "No family dates have been added yet.");
             return;
         }
-        saveQuickTasks(tasks);
-    }
-
-    private void saveQuickTasks(JSONArray tasks) {
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_QUICK_TASKS, tasks.toString()).apply();
-    }
-
-    private void toggleLauncherMode() {
-        mode = "grid".equals(mode) ? "drawer" : "grid";
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_MODE, mode).apply();
-        if (launcher != null) {
-            setExpanded(false);
-            buildActionsPanel();
-            updateLauncherSize();
+        for (int index = 0; index < Math.min(events.length(), 5); index++) {
+            JSONObject event = events.optJSONObject(index);
+            if (event == null) continue;
+            addSummary(content, event.optString("event_date") + " · " + event.optString("title"));
         }
-        showFeatureWindow("settings");
     }
 
-    private void launchFeatureInApp(String feature) {
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_PENDING_FEATURE, feature).apply();
-        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("com.famguard.app://feature/" + feature), this, MainActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        startActivity(intent);
-        dismissMiniWindow(true);
+    private void addCalendar(LinearLayout content, boolean quickAdd) {
+        JSONObject state = readOverlayState();
+        String featureToRefresh = activeFeature;
+        if (!hasOverlaySession(state)) {
+            addSummary(content, "Sign in to FamGuard once to load and add family dates here.");
+            return;
+        }
+        addMiniMonthView(content, state);
+        addUpcomingEvents(content, state);
+        addSummary(content, quickAdd ? "Add a family date" : "Quick add a family date");
+        EditText title = addField(content, "Name", "Family dinner, birthday…", false);
+        EditText date = addField(content, "Date", "YYYY-MM-DD", false);
+        date.setText(new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new java.util.Date()));
+        TextView status = addStatus(content);
+        addMiniButton(content, "Save date", () -> {
+            String eventTitle = title.getText().toString().trim();
+            String eventDate = date.getText().toString().trim();
+            if (eventTitle.isEmpty() || !eventDate.matches("\\d{4}-\\d{2}-\\d{2}")) {
+                status.setText("Enter a name and a date in YYYY-MM-DD format.");
+                return;
+            }
+            JSONObject row = new JSONObject();
+            try {
+                row.put("id", UUID.randomUUID().toString());
+                row.put("user_id", state.optString("userId"));
+                row.put("title", eventTitle);
+                row.put("event_date", eventDate);
+                row.put("event_type", "family");
+                row.put("is_recurring", false);
+            } catch (JSONException error) {
+                status.setText("The date could not be prepared.");
+                return;
+            }
+            submitRest(status, "Family date saved.", () -> requestSupabase("POST", "family_events", row), () -> {
+                stateArray(state, "calendarEvents").put(row);
+                saveOverlayState(state);
+                refreshIfFeatureOpen(featureToRefresh);
+            }, null);
+        });
+    }
+
+    private void addMiniMonthView(LinearLayout content, JSONObject state) {
+        Calendar month = Calendar.getInstance();
+        month.set(Calendar.DAY_OF_MONTH, 1);
+        addSummary(content, new java.text.SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(month.getTime()));
+        GridLayout grid = new GridLayout(this);
+        grid.setColumnCount(7);
+        grid.setUseDefaultMargins(false);
+        String[] weekdays = {"S", "M", "T", "W", "T", "F", "S"};
+        for (String weekday : weekdays) addCalendarCell(grid, weekday, false, false);
+        JSONArray events = stateArray(state, "calendarEvents");
+        int firstWeekday = month.get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY;
+        int daysInMonth = month.getActualMaximum(Calendar.DAY_OF_MONTH);
+        for (int blank = 0; blank < firstWeekday; blank++) addCalendarCell(grid, "", false, false);
+        int today = Calendar.getInstance().get(Calendar.DAY_OF_MONTH);
+        for (int day = 1; day <= daysInMonth; day++) {
+            String date = String.format(Locale.US, "%04d-%02d-%02d",
+                month.get(Calendar.YEAR), month.get(Calendar.MONTH) + 1, day);
+            boolean hasEvent = false;
+            for (int index = 0; index < events.length(); index++) {
+                JSONObject event = events.optJSONObject(index);
+                if (event != null && date.equals(event.optString("event_date"))) {
+                    hasEvent = true;
+                    break;
+                }
+            }
+            addCalendarCell(grid, hasEvent ? day + " •" : String.valueOf(day), day == today, hasEvent);
+        }
+        content.addView(grid, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void addCalendarCell(GridLayout grid, String text, boolean today, boolean hasEvent) {
+        TextView cell = new TextView(this);
+        cell.setText(text);
+        cell.setTextSize(10);
+        cell.setGravity(Gravity.CENTER);
+        cell.setTextColor(today || hasEvent ? COLOR_ACCENT : COLOR_DARK);
+        if (today) cell.setBackground(rounded(COLOR_WHITE, dp(12), COLOR_ACCENT, dp(1)));
+        GridLayout.LayoutParams params = new GridLayout.LayoutParams();
+        params.width = 0;
+        params.height = dp(30);
+        params.columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f);
+        grid.addView(cell, params);
+    }
+
+    private void addLocations(LinearLayout content) {
+        JSONObject state = readOverlayState();
+        JSONObject profile = state.optJSONObject("profile");
+        if (profile == null) {
+            addSummary(content, "Sign in and complete your profile to view connected family locations.");
+            return;
+        }
+        addSummary(content, "Connected family · current locations are visible only to accepted members.");
+        JSONArray members = stateArray(state, "familyMembers");
+        JSONArray locations = stateArray(state, "locations");
+        addLocationRow(content, profile.optString("displayName", "You") + " (you)", state.optString("userId"), locations);
+        for (int index = 0; index < members.length(); index++) {
+            JSONObject member = members.optJSONObject(index);
+            if (member != null) addLocationRow(content, member.optString("name", "Family member"), member.optString("id"), locations);
+        }
+        TextView status = addStatus(content);
+        CheckBox sharing = new CheckBox(this);
+        sharing.setText("Share my current location with family");
+        sharing.setTextColor(COLOR_DARK);
+        sharing.setChecked(profile.optBoolean("shareLocation"));
+        content.addView(sharing);
+        sharing.setOnCheckedChangeListener((button, checked) -> {
+            sharing.setEnabled(false);
+            JSONObject patch = new JSONObject();
+            try {
+                patch.put("share_location", checked);
+                patch.put("updated_at", isoNow());
+            } catch (JSONException error) {
+                status.setText("Location sharing could not be changed.");
+                sharing.setEnabled(true);
+                return;
+            }
+            submitRest(status, checked ? "Location sharing is on." : "Location sharing is off.", () -> requestSupabase(
+                "PATCH", "user_profiles?user_id=eq." + Uri.encode(state.optString("userId")), patch), () -> {
+                try {
+                    profile.put("shareLocation", checked);
+                } catch (JSONException error) {
+                    status.setText("Location sharing updated, but the floating view could not refresh.");
+                }
+                saveOverlayState(state);
+                sharing.setEnabled(true);
+            }, () -> {
+                sharing.setChecked(!checked);
+                sharing.setEnabled(true);
+            });
+        });
+        addMiniButton(content, "Refresh my location now", () -> refreshNativeLocation(state, status));
+    }
+
+    private void addLocationRow(LinearLayout content, String name, String userId, JSONArray locations) {
+        for (int index = 0; index < locations.length(); index++) {
+            JSONObject location = locations.optJSONObject(index);
+            if (location == null || !userId.equals(location.optString("user_id"))) continue;
+            addSummary(content, name + " · " + String.format(Locale.US, "%.5f, %.5f",
+                location.optDouble("latitude"), location.optDouble("longitude"))
+                + " · " + location.optString("updated_at"));
+            return;
+        }
+        addSummary(content, name + " · No recent location shared");
+    }
+
+    private void refreshNativeLocation(JSONObject state, TextView status) {
+        Location location = getRecentDeviceLocation();
+        if (location == null) {
+            status.setText("No recent GPS fix. Enable location tracking in FamGuard first.");
+            return;
+        }
+        JSONObject row = new JSONObject();
+        try {
+            row.put("user_id", state.optString("userId"));
+            row.put("latitude", location.getLatitude());
+            row.put("longitude", location.getLongitude());
+            row.put("updated_at", isoNow());
+        } catch (JSONException error) {
+            status.setText("The location could not be prepared.");
+            return;
+        }
+        submitRest(status, "Current location updated.", () -> requestSupabase("POST",
+            "locations?on_conflict=user_id", row, "resolution=merge-duplicates,return=representation"), () -> {
+            JSONArray locations = stateArray(state, "locations");
+            JSONArray fresh = new JSONArray();
+            for (int index = 0; index < locations.length(); index++) {
+                JSONObject previous = locations.optJSONObject(index);
+                if (previous != null && !state.optString("userId").equals(previous.optString("user_id"))) fresh.put(previous);
+            }
+            fresh.put(row);
+            try {
+                state.put("locations", fresh);
+            } catch (JSONException ignored) {
+                status.setText("Location updated, but the floating view could not refresh.");
+            }
+            saveOverlayState(state);
+        }, null);
+    }
+
+    private Location getRecentDeviceLocation() {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
+            && checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) return null;
+        LocationManager manager = (LocationManager) getSystemService(LOCATION_SERVICE);
+        Location best = null;
+        for (String provider : new String[]{LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER}) {
+            try {
+                Location candidate = manager.getLastKnownLocation(provider);
+                if (candidate != null && (best == null || candidate.getTime() > best.getTime())) best = candidate;
+            } catch (SecurityException ignored) {
+                return null;
+            }
+        }
+        return best != null && System.currentTimeMillis() - best.getTime() < 120000 ? best : null;
+    }
+
+    private void addSos(LinearLayout content) {
+        JSONObject state = readOverlayState();
+        if (!hasOverlaySession(state)) {
+            addSummary(content, "Sign in to FamGuard once before sending SOS alerts from the floating window.");
+            return;
+        }
+        JSONArray members = stateArray(state, "familyMembers");
+        if (members.length() == 0) {
+            addSummary(content, "Connect at least one family member before sending an SOS.");
+            return;
+        }
+        addSummary(content, "Choose a situation, then confirm to alert your connected family.");
+        EditText reason = addField(content, "Situation", "Describe the help you need", false);
+        for (String preset : new String[]{"Medical emergency", "Feeling unsafe", "Need pickup now"}) {
+            addMiniButton(content, preset, () -> reason.setText(preset));
+        }
+        List<String> recipientNames = new ArrayList<>();
+        List<String> recipientIds = new ArrayList<>();
+        recipientNames.add("All connected family");
+        recipientIds.add("");
+        for (int index = 0; index < members.length(); index++) {
+            JSONObject member = members.optJSONObject(index);
+            if (member == null) continue;
+            recipientNames.add(member.optString("name", "Family member"));
+            recipientIds.add(member.optString("id"));
+        }
+        Spinner recipients = new Spinner(this);
+        recipients.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, recipientNames));
+        content.addView(recipients);
+        TextView status = addStatus(content);
+        addMiniButton(content, "Confirm & send SOS", () -> sendNativeSos(state, reason, recipientIds.get(recipients.getSelectedItemPosition()), status));
+    }
+
+    private void sendNativeSos(JSONObject state, EditText reasonInput, String targetId, TextView status) {
+        String reason = reasonInput.getText().toString().trim();
+        if (reason.isEmpty() || reason.length() > 300) {
+            status.setText("Enter a situation (up to 300 characters).");
+            return;
+        }
+        Location location = getRecentDeviceLocation();
+        if (location == null) {
+            status.setText("A current GPS fix is needed. Turn on Location tracking in FamGuard and try again.");
+            return;
+        }
+        JSONObject alert = new JSONObject();
+        try {
+            alert.put("user_id", state.optString("userId"));
+            alert.put("target_user_id", targetId.isEmpty() ? JSONObject.NULL : targetId);
+            alert.put("kind", "sos");
+            alert.put("title", "Family SOS");
+            alert.put("message", reason);
+            alert.put("situation_reason", reason);
+            alert.put("latitude", location.getLatitude());
+            alert.put("longitude", location.getLongitude());
+            alert.put("status", "active");
+        } catch (JSONException error) {
+            status.setText("The SOS could not be prepared.");
+            return;
+        }
+        String recipient = targetId.isEmpty() ? "all connected family" : "your selected family member";
+        submitRest(status, "SOS sent to " + recipient + ".", () -> requestSupabase("POST", "family_alerts", alert), null, null);
+    }
+
+    private void addFamilyDashboard(LinearLayout content) {
+        JSONObject state = readOverlayState();
+        JSONObject profile = state.optJSONObject("profile");
+        if (profile == null) {
+            addSummary(content, "Sign in and complete your FamGuard profile to see your family circle.");
+            return;
+        }
+        addSummary(content, profile.optString("displayName", "FamGuard member") + " · Family ID " + profile.optString("familyCode", "not set"));
+        JSONArray members = stateArray(state, "familyMembers");
+        addSummary(content, members.length() + " connected family member" + (members.length() == 1 ? "" : "s"));
+        for (int index = 0; index < members.length(); index++) {
+            JSONObject member = members.optJSONObject(index);
+            if (member != null) addSummary(content, member.optString("name") + " · " + member.optString("relationship", "Family"));
+        }
+        addMiniButton(content, "Copy family ID", () -> {
+            android.content.ClipboardManager clipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("FamGuard family ID", profile.optString("familyCode")));
+            Toast.makeText(this, "Family ID copied.", Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    private void addCommunity(LinearLayout content) {
+        JSONObject state = readOverlayState();
+        String featureToRefresh = activeFeature;
+        if (!hasOverlaySession(state)) {
+            addSummary(content, "Sign in to FamGuard once to share community posts here.");
+            return;
+        }
+        JSONArray posts = stateArray(state, "posts");
+        for (int index = 0; index < Math.min(posts.length(), 4); index++) {
+            JSONObject post = posts.optJSONObject(index);
+            if (post != null) addSummary(content, post.optString("author_name", "Family") + ": " + post.optString("content"));
+        }
+        EditText input = addField(content, "Write a post", "Share a small win or question", true);
+        TextView status = addStatus(content);
+        addMiniButton(content, "Share post", () -> {
+            String text = input.getText().toString().trim();
+            if (text.isEmpty() || text.length() > 500) {
+                status.setText("Write a post up to 500 characters.");
+                return;
+            }
+            JSONObject profile = state.optJSONObject("profile");
+            JSONObject row = new JSONObject();
+            try {
+                row.put("user_id", state.optString("userId"));
+                row.put("author_name", profile == null ? "FamGuard member" : profile.optString("displayName"));
+                row.put("topic", "Family life");
+                row.put("content", text);
+            } catch (JSONException error) {
+                status.setText("The post could not be prepared.");
+                return;
+            }
+            submitRest(status, "Post shared with your community.", () -> requestSupabase("POST", "community_posts", row), () -> {
+                posts.put(row);
+                saveOverlayState(state);
+                refreshIfFeatureOpen(featureToRefresh);
+            }, null);
+        });
+    }
+
+    private void refreshIfFeatureOpen(String feature) {
+        if (feature != null && miniWindow != null && feature.equals(activeFeature)) {
+            showFeatureWindow(feature);
+        }
+    }
+
+    private void addSettings(LinearLayout content) {
+        addSummary(content, "Floating launcher style · " + ("grid".equals(mode) ? "3 × 3 grid" : "snap-to-edge drawer"));
+        addMiniButton(content, "Switch launcher layout", () -> {
+            mode = "grid".equals(mode) ? "drawer" : "grid";
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_MODE, mode).apply();
+            if (launcher != null) {
+                setExpanded(false);
+                buildActionsPanel();
+                updateLauncherSize();
+            }
+            showFeatureWindow("settings");
+        });
+        addSummary(content, "Privacy: location sharing is off unless you turn it on in Locations.");
+    }
+
+    private TextView addStatus(LinearLayout content) {
+        TextView status = new TextView(this);
+        status.setTextColor(COLOR_DARK);
+        status.setTextSize(12);
+        status.setPadding(0, dp(8), 0, dp(4));
+        content.addView(status);
+        return status;
+    }
+
+    private interface RestAction {
+        void run() throws Exception;
+    }
+
+    private void submitRest(TextView status, String success, RestAction action, Runnable onSuccess, Runnable onFailure) {
+        status.setText("Saving…");
+        overlayRequests.execute(() -> {
+            try {
+                action.run();
+                mainHandler.post(() -> {
+                    status.setText(success);
+                    if (onSuccess != null) onSuccess.run();
+                });
+            } catch (Exception error) {
+                String message = error.getMessage() == null ? "Request failed." : error.getMessage();
+                mainHandler.post(() -> {
+                    status.setText("Could not save: " + message);
+                    if (onFailure != null) onFailure.run();
+                });
+            }
+        });
+    }
+
+    private String requestSupabase(String method, String path, JSONObject body) throws Exception {
+        return requestSupabase(method, path, body, "return=representation");
+    }
+
+    private String isoNow() {
+        java.text.SimpleDateFormat format = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+        format.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+        return format.format(new java.util.Date());
+    }
+
+    private String requestSupabase(String method, String path, JSONObject body, String prefer) throws Exception {
+        JSONObject state = readOverlayState();
+        if (!hasOverlaySession(state)) throw new IllegalStateException("Sign in to FamGuard to use this action.");
+        String baseUrl = state.optString("apiUrl").replaceAll("/+$", "");
+        URL url = new URL(baseUrl + "/rest/v1/" + path);
+        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        connection.setRequestMethod(method);
+        connection.setConnectTimeout(12000);
+        connection.setReadTimeout(12000);
+        connection.setRequestProperty("apikey", state.optString("anonKey"));
+        connection.setRequestProperty("Authorization", "Bearer " + state.optString("accessToken"));
+        connection.setRequestProperty("Content-Type", "application/json");
+        connection.setRequestProperty("Prefer", prefer);
+        if (body != null) {
+            connection.setDoOutput(true);
+            try (OutputStream output = connection.getOutputStream()) {
+                output.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        int responseCode = connection.getResponseCode();
+        InputStream responseStream = responseCode < 400 ? connection.getInputStream() : connection.getErrorStream();
+        String responseText = readResponse(responseStream);
+        connection.disconnect();
+        if (responseCode < 200 || responseCode >= 300) {
+            throw new IllegalStateException("Supabase returned HTTP " + responseCode + (responseText.isEmpty() ? "." : ": " + responseText));
+        }
+        return responseText;
+    }
+
+    private String readResponse(InputStream input) throws Exception {
+        if (input == null) return "";
+        StringBuilder text = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) text.append(line);
+        }
+        return text.toString();
     }
 
     private EditText addField(LinearLayout content, String label, String hint, boolean multiline) {
@@ -654,6 +1085,7 @@ public class FloatingOverlayService extends Service {
     }
 
     private void dismissMiniWindow(boolean animate) {
+        activeFeature = null;
         if (miniWindow == null) return;
         View closing = miniWindow;
         miniWindow = null;
@@ -741,6 +1173,7 @@ public class FloatingOverlayService extends Service {
         if (miniWindow != null) dismissMiniWindow(false);
         if (launcher != null && windowManager != null) removeWindow(launcher);
         launcher = null;
+        overlayRequests.shutdownNow();
         stopForeground(true);
         super.onDestroy();
     }

@@ -1,9 +1,12 @@
 import { playNotificationSound, stopNotificationSound } from './notificationSound.js';
-import { supabase } from './supabaseClient.js';
+import { supabase, supabaseConfig } from './supabaseClient.js';
 import { registerPushSubscription, unregisterPushSubscription } from './utils/pushService.js';
 import { App } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
+import { Geolocation } from '@capacitor/geolocation';
+
+const NativeLauncher = registerPlugin('FloatingLauncher');
 
 if (Capacitor.isNativePlatform() && supabase) {
   const handledOAuthCallbacks = new Set();
@@ -65,10 +68,12 @@ let profile = null;
 let familyMembers = [];
 let familyRequests = [];
 let sharedLocations = [];
+let communityPosts = [];
 let taskQueue = Promise.resolve();
 let calendarQueue = Promise.resolve();
 let locationQueue = Promise.resolve();
 let locationWatchId = null;
+let locationStartSequence = 0;
 let locationHeartbeatTimer = null;
 let latestLocationCoordinates = null;
 let lastLocationWriteAt = 0;
@@ -82,6 +87,61 @@ let selectedLocationUserId = null;
 let mappedLocationVersion = '';
 let incomingSosAlerts = new Map();
 let activeSosBannerId = null;
+let currentSession = null;
+
+function syncNativeOverlayState() {
+  if (!Capacitor.isNativePlatform() || !supabaseConfig) return;
+  const state = {
+    apiUrl: supabaseConfig.url,
+    anonKey: supabaseConfig.key,
+    accessToken: currentSession?.access_token || '',
+    userId: user?.id || '',
+    profile: profile ? {
+      displayName: profile.display_name,
+      familyCode: profile.family_code,
+      shareLocation: profile.share_location
+    } : null,
+    familyMembers: familyMembers.map(member => ({
+      id: member.member_id,
+      name: member.display_name,
+      relationship: member.relationship,
+      sharingLocation: member.sharing_location
+    })),
+    tasks: (window.famguardTasks || []).map(task => ({
+      id: task.id,
+      title: task.text,
+      is_complete: task.done,
+      scheduled_for: task.scheduledFor || null
+    })),
+    calendarEvents: (window.famguardCalendarEvents || []).map(event => ({
+      id: event.id,
+      title: event.title,
+      event_date: event.date,
+      event_type: event.type || 'family',
+      is_recurring: Boolean(event.recurring),
+      person_name: event.personName || null,
+      event_time: event.time || null,
+      event_end_time: event.endTime || null,
+      event_description: event.description || null,
+      event_location: event.location || null
+    })),
+    locations: sharedLocations.map(location => ({
+      user_id: location.user_id,
+      latitude: location.latitude,
+      longitude: location.longitude,
+      updated_at: location.updated_at
+    })),
+    posts: communityPosts.slice(0, 10).map(post => ({
+      author_name: post.author_name,
+      content: post.content,
+      topic: post.topic
+    })),
+    trackingEnabled: Boolean(user && getLocationTrackingPreference(user.id))
+  };
+  void NativeLauncher.syncOverlayState({ state }).catch(error => {
+    window.toast(`Floating window data could not be refreshed: ${error instanceof Error ? error.message : String(error)}`);
+  });
+}
 
 function setStatus(message) {
   cloudStatus.textContent = message;
@@ -200,9 +260,38 @@ function updateLocationUi(enabled, message) {
     : 'Tracking is off. Turn it on from Locations when you want to save this device’s location.';
 }
 
+async function getLocationPosition(options = {}) {
+  if (Capacitor.isNativePlatform()) {
+    return Geolocation.getCurrentPosition({
+      enableHighAccuracy: true,
+      timeout: 15000,
+      maximumAge: 10000,
+      ...options
+    });
+  }
+  if (!window.isSecureContext || !navigator.geolocation) {
+    throw new Error('Location tracking requires browser geolocation on a secure HTTPS page.');
+  }
+  return new Promise((resolve, reject) => {
+    navigator.geolocation.getCurrentPosition(resolve, reject, {
+      enableHighAccuracy: true,
+      timeout: 15000,
+      maximumAge: 10000,
+      ...options
+    });
+  });
+}
+
 async function stopLocationTracking({ removeSaved = true, userId = user?.id } = {}) {
-  if (locationWatchId !== null && navigator.geolocation) {
-    navigator.geolocation.clearWatch(locationWatchId);
+  locationStartSequence += 1;
+  if (locationWatchId !== null) {
+    if (Capacitor.isNativePlatform() && locationWatchId !== 'requesting') {
+      await Geolocation.clearWatch({ id: locationWatchId }).catch(error => {
+        window.toast(`Location tracking could not be stopped: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    } else if (!Capacitor.isNativePlatform() && typeof locationWatchId === 'number' && navigator.geolocation) {
+      navigator.geolocation.clearWatch(locationWatchId);
+    }
   }
   if (locationHeartbeatTimer) clearInterval(locationHeartbeatTimer);
   locationHeartbeatTimer = null;
@@ -256,6 +345,7 @@ function queueLocationWrite(trackingUserId, coordinates) {
       ? `Location shared with accepted family at ${new Date(row.updated_at).toLocaleTimeString()}.`
       : `Location saved privately at ${new Date(row.updated_at).toLocaleTimeString()}.`;
     void loadFamilyLocations({ silent: true });
+    syncNativeOverlayState();
   }).catch(error => {
     if (user?.id !== trackingUserId) return;
     const message = error instanceof Error ? error.message : String(error);
@@ -265,7 +355,7 @@ function queueLocationWrite(trackingUserId, coordinates) {
   });
 }
 
-function startLocationTracking() {
+async function startLocationTracking() {
   if (!supabase || !user) {
     updateLocationUi(false, 'Sign in to save this device’s location to your account.');
     window.toast('Sign in before starting location tracking.');
@@ -276,7 +366,7 @@ function startLocationTracking() {
     window.toast('Complete your profile before enabling location tracking.');
     return;
   }
-  if (!window.isSecureContext || !navigator.geolocation) {
+  if (!Capacitor.isNativePlatform() && (!window.isSecureContext || !navigator.geolocation)) {
     updateLocationUi(false, 'Location tracking requires browser geolocation on a secure HTTPS page.');
     window.toast('Location tracking is unavailable in this browser or connection.');
     return;
@@ -284,38 +374,86 @@ function startLocationTracking() {
   if (locationWatchId !== null) return;
 
   const trackingUserId = user.id;
+  const startSequence = ++locationStartSequence;
   lastLocationWriteAt = 0;
   latestLocationCoordinates = null;
-  updateLocationUi(true, profile.share_location
-    ? 'Waiting for a location fix. Recent coordinates will be visible to accepted family members.'
-    : 'Waiting for a location fix. Coordinates are saved privately to your account.');
-  locationWatchId = navigator.geolocation.watchPosition(position => {
-    if (locationWatchId === null || user?.id !== trackingUserId) return;
+  locationWatchId = 'requesting';
+  updateLocationUi(true, 'Requesting location permission and a current location…');
+  try {
+    if (Capacitor.isNativePlatform()) {
+      let permissions = await Geolocation.checkPermissions();
+      if (permissions.location !== 'granted') {
+        permissions = await Geolocation.requestPermissions({ permissions: ['location'] });
+      }
+      if (permissions.location !== 'granted') {
+        throw new Error('Location permission was denied. Allow FamGuard location access in Android settings and try again.');
+      }
+    }
+
+    const position = await getLocationPosition();
+    if (locationStartSequence !== startSequence || user?.id !== trackingUserId) return;
+    locationWatchId = 'requesting';
     latestLocationCoordinates = {
       latitude: position.coords.latitude,
       longitude: position.coords.longitude
     };
     queueLocationWrite(trackingUserId, latestLocationCoordinates);
-  }, error => {
-    if (locationWatchId === null || user?.id !== trackingUserId) return;
-    if (error.code === 1) {
-      setLocationTrackingPreference(false, trackingUserId);
-      void stopLocationTracking({ userId: trackingUserId });
-      locationUpdateStatus.textContent = 'Location permission was denied. Allow access in your browser settings and try again.';
-    } else {
-      locationUpdateStatus.textContent = `Location error: ${error.message}`;
-      window.toast(`Location error: ${error.message}`);
-    }
-  }, {
-    enableHighAccuracy: true,
-    timeout: 15000,
-    maximumAge: 10000
-  });
-  locationHeartbeatTimer = setInterval(() => {
-    if (locationWatchId !== null && user?.id === trackingUserId && latestLocationCoordinates) {
+    updateLocationUi(true, profile.share_location
+      ? 'Current location acquired. Recent coordinates will be visible to accepted family members.'
+      : 'Current location acquired and saved privately to your account.');
+
+    const onPosition = nextPosition => {
+      if (!nextPosition || locationWatchId === null || user?.id !== trackingUserId) return;
+      latestLocationCoordinates = {
+        latitude: nextPosition.coords.latitude,
+        longitude: nextPosition.coords.longitude
+      };
       queueLocationWrite(trackingUserId, latestLocationCoordinates);
+    };
+    const onError = error => {
+      if (locationWatchId === null || user?.id !== trackingUserId) return;
+      const message = error instanceof Error ? error.message : error.message || String(error);
+      locationUpdateStatus.textContent = `Location error: ${message}`;
+      window.toast(`Location error: ${message}`);
+    };
+
+    if (Capacitor.isNativePlatform()) {
+      const watchId = await Geolocation.watchPosition({
+        enableHighAccuracy: true,
+        timeout: 15000,
+        maximumAge: 10000
+      }, (nextPosition, error) => {
+        if (error) onError(error);
+        else onPosition(nextPosition);
+      });
+      if (locationStartSequence !== startSequence || user?.id !== trackingUserId) {
+        await Geolocation.clearWatch({ id: watchId });
+        return;
+      }
+      locationWatchId = watchId;
+    } else {
+      locationWatchId = navigator.geolocation.watchPosition(onPosition, onError, {
+        enableHighAccuracy: true,
+        timeout: 15000,
+        maximumAge: 10000
+      });
     }
-  }, 30000);
+
+    locationHeartbeatTimer = setInterval(() => {
+      if (locationWatchId !== null && user?.id === trackingUserId && latestLocationCoordinates) {
+        queueLocationWrite(trackingUserId, latestLocationCoordinates);
+      }
+    }, 30000);
+    setLocationTrackingPreference(true, trackingUserId);
+    syncNativeOverlayState();
+  } catch (error) {
+    if (locationStartSequence !== startSequence) return;
+    locationWatchId = null;
+    setLocationTrackingPreference(false, trackingUserId);
+    const message = error instanceof Error ? error.message : String(error);
+    updateLocationUi(false, message);
+    window.toast(message);
+  }
 }
 
 const relationshipLabels = {
@@ -428,6 +566,7 @@ function openProfileDialog({ required = false } = {}) {
       close();
       if (getLocationTrackingPreference(activeUser.id)) startLocationTracking();
       await Promise.all([loadFamilyData(), loadFamilyLocations()]);
+      syncNativeOverlayState();
       subscribeToFamilyUpdates();
       startFamilyRefresh(activeUser.id);
       window.toast('Your private profile was saved.');
@@ -461,6 +600,7 @@ async function loadProfile({ promptOnMissing = true } = {}) {
 
   profile = data;
   renderProfile();
+  syncNativeOverlayState();
   if (profile) {
     profilePromptUserId = null;
     if (getLocationTrackingPreference(activeUser.id)) startLocationTracking();
@@ -621,6 +761,7 @@ async function loadFamilyData() {
   familyRequests = requestsResult.data || [];
   renderFamilyMembers();
   renderFamilyRequests();
+  syncNativeOverlayState();
   return true;
 }
 
@@ -747,6 +888,7 @@ async function loadFamilyLocations({ silent = false } = {}) {
   const freshnessLimit = Date.now() - 120000;
   sharedLocations = (data || []).filter(row => Date.parse(row.updated_at) >= freshnessLimit);
   renderFamilyLocations();
+  syncNativeOverlayState();
   return true;
 }
 
@@ -987,6 +1129,7 @@ function syncTasks() {
     taskIds.clear();
     currentIds.forEach(id => taskIds.add(id));
   }).catch(error => window.toast(`Task sync failed: ${error.message}`));
+  void taskQueue.then(syncNativeOverlayState);
 }
 
 async function loadTasks() {
@@ -1007,6 +1150,7 @@ async function loadTasks() {
   data.forEach(row => taskIds.add(row.id));
   window.famguardRenderTasks();
   window.famguardHydrating = false;
+  syncNativeOverlayState();
 }
 
 function syncCalendarEvents() {
@@ -1047,6 +1191,7 @@ function syncCalendarEvents() {
     setStatus(`Calendar sync failed: ${error.message}`);
     window.toast(`Calendar sync failed: ${error.message}`);
   });
+  void calendarQueue.then(syncNativeOverlayState);
 }
 
 async function loadCalendarEvents() {
@@ -1081,6 +1226,7 @@ async function loadCalendarEvents() {
   });
   window.famguardCalendarEvents.forEach(event => merged.set(event.id, event));
   window.famguardSetCalendarEvents([...merged.values()]);
+  syncNativeOverlayState();
 }
 
 function renderPosts(rows) {
@@ -1113,7 +1259,9 @@ async function loadPosts() {
     setStatus(`Signed in, but database setup needs attention: ${error.message}`);
     return;
   }
+  communityPosts = data || [];
   renderPosts(data);
+  syncNativeOverlayState();
 }
 
 function alertSenderName(alert) {
@@ -1340,6 +1488,7 @@ async function loadSession(session) {
     calendarEventIds.clear();
   }
   window.famguardSetCalendarOwner(nextUser?.id || null);
+  currentSession = session || null;
   user = nextUser;
   window.famguardUser = user;
   renderAccount();
@@ -1359,6 +1508,7 @@ async function loadSession(session) {
     renderFamilyMembers();
     renderFamilyRequests();
     renderFamilyLocations();
+    syncNativeOverlayState();
     return;
   }
   if ('Notification' in window && Notification.permission === 'granted' && registeredPushUserId !== user.id) {
@@ -1395,6 +1545,7 @@ async function loadSession(session) {
   }
   subscribeToAlerts();
   handleSosDeepLink();
+  syncNativeOverlayState();
 }
 
 function submitCommunityPost() {
@@ -1707,6 +1858,19 @@ document.getElementById('sign-out-button').addEventListener('click', async () =>
 });
 document.getElementById('enable-notifications').addEventListener('click', requestNotifications);
 window.addEventListener('focus', updateNotificationPermissionStatus);
+void App.addListener('appStateChange', ({ isActive }) => {
+  if (!isActive || !user) return;
+  void Promise.all([
+    loadTasks(),
+    loadCalendarEvents(),
+    loadFamilyLocations({ silent: true }),
+    loadPosts()
+  ]).catch(error => {
+    window.toast(`FamGuard could not refresh floating changes: ${error instanceof Error ? error.message : String(error)}`);
+  });
+}).catch(error => {
+  window.toast(`FamGuard could not listen for floating-window changes: ${error instanceof Error ? error.message : String(error)}`);
+});
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('message', event => {
     const message = event.data;
@@ -1716,8 +1880,14 @@ if ('serviceWorker' in navigator) {
   });
 }
 updateNotificationPermissionStatus();
-window.addEventListener('famguard:tasks-changed', syncTasks);
-window.addEventListener('famguard:calendar-events-changed', syncCalendarEvents);
+window.addEventListener('famguard:tasks-changed', () => {
+  syncTasks();
+  syncNativeOverlayState();
+});
+window.addEventListener('famguard:calendar-events-changed', () => {
+  syncCalendarEvents();
+  syncNativeOverlayState();
+});
 
 if (supabase) {
   renderAccount();

@@ -91,6 +91,26 @@ public class FloatingLauncherPlugin extends Plugin {
         call.resolve(result);
     }
 
+    @PluginMethod
+    public void syncOverlayState(PluginCall call) {
+        com.getcapacitor.JSObject state = call.getObject("state");
+        if (state == null) {
+            call.reject("Overlay state is required.");
+            return;
+        }
+        getContext().getSharedPreferences(FloatingOverlayService.PREFS, 0)
+            .edit()
+            .putString(FloatingOverlayService.PREF_OVERLAY_STATE, state.toString())
+            .apply();
+        if (getContext().getSharedPreferences(FloatingOverlayService.PREFS, 0)
+            .getBoolean(FloatingOverlayService.PREF_ENABLED, false)) {
+            Intent intent = new Intent(getContext(), FloatingOverlayService.class);
+            intent.setAction(FloatingOverlayService.ACTION_UPDATE_STATE);
+            ContextCompat.startForegroundService(getContext(), intent);
+        }
+        call.resolve();
+    }
+
     private boolean hasOverlayPermission() {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(getContext());
     }
