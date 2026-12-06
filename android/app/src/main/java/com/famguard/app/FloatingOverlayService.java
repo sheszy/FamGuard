@@ -106,6 +106,7 @@ public class FloatingOverlayService extends Service {
     private boolean snappedLeft;
     private String mode = "drawer";
     private String activeFeature;
+    private ValueAnimator edgeAnimator;
 
     @Override
     public void onCreate() {
@@ -300,26 +301,29 @@ public class FloatingOverlayService extends Service {
 
     private void animateToEdge(int targetX) {
         if (layoutParams == null || launcher == null) return;
-        ValueAnimator animator = ValueAnimator.ofInt(layoutParams.x, targetX);
-        animator.setDuration(240);
-        animator.setInterpolator(new DecelerateInterpolator());
-        animator.addUpdateListener(value -> {
+        if (edgeAnimator != null) edgeAnimator.cancel();
+        edgeAnimator = ValueAnimator.ofInt(layoutParams.x, targetX);
+        edgeAnimator.setDuration(240);
+        edgeAnimator.setInterpolator(new DecelerateInterpolator());
+        edgeAnimator.addUpdateListener(value -> {
             if (launcher == null || layoutParams == null) return;
             layoutParams.x = (int) value.getAnimatedValue();
             windowManager.updateViewLayout(launcher, layoutParams);
         });
-        animator.start();
+        edgeAnimator.start();
     }
 
     private void setExpanded(boolean open) {
         if (launcher == null || layoutParams == null || expanded == open) return;
+        actionsPanel.animate().cancel();
         expanded = open;
         if (open) {
             arrangeChildren();
-            actionsPanel.setVisibility(View.VISIBLE);
             actionsPanel.setAlpha(0f);
             actionsPanel.setScaleX(0.9f);
             actionsPanel.setScaleY(0.9f);
+            actionsPanel.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+            actionsPanel.setVisibility(View.VISIBLE);
             updateLauncherBounds();
             actionsPanel.animate()
                 .alpha(1f)
@@ -327,8 +331,10 @@ public class FloatingOverlayService extends Service {
                 .scaleY(1f)
                 .setDuration(240)
                 .setInterpolator(new OvershootInterpolator(0.7f))
+                .withEndAction(() -> actionsPanel.setLayerType(View.LAYER_TYPE_NONE, null))
                 .start();
         } else {
+            actionsPanel.setLayerType(View.LAYER_TYPE_HARDWARE, null);
             actionsPanel.animate()
                 .alpha(0f)
                 .scaleX(0.92f)
@@ -340,6 +346,7 @@ public class FloatingOverlayService extends Service {
                         actionsPanel.setVisibility(View.GONE);
                         updateLauncherBounds();
                     }
+                    actionsPanel.setLayerType(View.LAYER_TYPE_NONE, null);
                 })
                 .start();
         }
@@ -446,21 +453,24 @@ public class FloatingOverlayService extends Service {
             }
             return false;
         });
-        windowManager.addView(miniWindow, miniLayoutParams);
-        miniWindow.post(() -> {
-            if (miniWindow != card || miniLayoutParams == null) return;
+        View opening = miniWindow;
+        opening.setAlpha(0f);
+        opening.setScaleX(0.94f);
+        opening.setScaleY(0.94f);
+        opening.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        windowManager.addView(opening, miniLayoutParams);
+        opening.post(() -> {
+            if (miniWindow != opening || miniLayoutParams == null) return;
             miniLayoutParams.y = Math.max(dp(8), (displayHeight() - card.getHeight()) / 2);
-            windowManager.updateViewLayout(card, miniLayoutParams);
+            windowManager.updateViewLayout(opening, miniLayoutParams);
         });
-        miniWindow.setAlpha(0f);
-        miniWindow.setScaleX(0.94f);
-        miniWindow.setScaleY(0.94f);
-        miniWindow.animate()
+        opening.animate()
             .alpha(1f)
             .scaleX(1f)
             .scaleY(1f)
             .setDuration(230)
             .setInterpolator(new DecelerateInterpolator())
+            .withEndAction(() -> opening.setLayerType(View.LAYER_TYPE_NONE, null))
             .start();
     }
 
@@ -1090,14 +1100,19 @@ public class FloatingOverlayService extends Service {
         View closing = miniWindow;
         miniWindow = null;
         miniLayoutParams = null;
+        closing.animate().cancel();
         if (animate) {
+            closing.setLayerType(View.LAYER_TYPE_HARDWARE, null);
             closing.animate()
                 .alpha(0f)
                 .scaleX(0.94f)
                 .scaleY(0.94f)
                 .setDuration(180)
                 .setInterpolator(new DecelerateInterpolator())
-                .withEndAction(() -> removeWindow(closing))
+                .withEndAction(() -> {
+                    closing.setLayerType(View.LAYER_TYPE_NONE, null);
+                    removeWindow(closing);
+                })
                 .start();
         } else {
             removeWindow(closing);
@@ -1170,6 +1185,8 @@ public class FloatingOverlayService extends Service {
 
     @Override
     public void onDestroy() {
+        if (edgeAnimator != null) edgeAnimator.cancel();
+        if (actionsPanel != null) actionsPanel.animate().cancel();
         if (miniWindow != null) dismissMiniWindow(false);
         if (launcher != null && windowManager != null) removeWindow(launcher);
         launcher = null;

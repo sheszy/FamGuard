@@ -5,6 +5,7 @@ import { App } from '@capacitor/app';
 import { Browser } from '@capacitor/browser';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { Geolocation } from '@capacitor/geolocation';
+import './pullToRefresh.css';
 
 const NativeLauncher = registerPlugin('FloatingLauncher');
 
@@ -582,7 +583,7 @@ async function uploadAvatar(userId, blob) {
   });
   if (error) throw new Error(`Profile photo upload failed: ${error.message}`);
   const { data } = supabase.storage.from('family-avatars').getPublicUrl(path);
-  return `${data.publicUrl}?v=${Date.now()}`;
+  return `${data.publicUrl}?t=${Date.now()}`;
 }
 
 function renderProfile() {
@@ -682,7 +683,9 @@ function openProfileDialog({ required = false } = {}) {
       renderProfile();
       close();
       if (getLocationTrackingPreference(activeUser.id)) startLocationTracking();
-      await Promise.all([loadFamilyData(), loadFamilyLocations(), loadFamilyMessages()]);
+      await loadProfile({ promptOnMissing: false, preserveOnError: true });
+      await loadFamilyData();
+      await Promise.all([loadFamilyLocations(), loadFamilyMessages()]);
       syncNativeOverlayState();
       subscribeToFamilyUpdates();
       startFamilyRefresh(activeUser.id);
@@ -730,14 +733,14 @@ function openProfileDialog({ required = false } = {}) {
   });
 }
 
-async function loadProfile({ promptOnMissing = true } = {}) {
+async function loadProfile({ promptOnMissing = true, preserveOnError = false } = {}) {
   const activeUser = user;
   const { data, error } = await supabase.from('user_profiles')
     .select('user_id,display_name,avatar_url,phone,relationship,birth_date,family_code,share_location,notification_sound')
     .maybeSingle();
   if (user?.id !== activeUser?.id) return false;
   if (error) {
-    profile = null;
+    if (!preserveOnError) profile = null;
     renderProfile();
     setStatus(`Signed in, but profile setup needs attention: ${error.message}`);
     window.toast('Run the updated supabase/schema.sql before setting up a profile.');
@@ -2171,6 +2174,138 @@ document.getElementById('sign-out-button').addEventListener('click', async () =>
   if (error) window.toast(error.message);
 });
 document.getElementById('enable-notifications').addEventListener('click', requestNotifications);
+
+async function refreshActiveSupabaseData() {
+  if (!user || !supabase) return;
+  const activeUserId = user.id;
+  await loadProfile({ promptOnMissing: false, preserveOnError: true });
+  if (user?.id !== activeUserId) return;
+
+  const refreshResults = await Promise.allSettled([
+    loadFamilyData(),
+    loadTasks(),
+    loadCalendarEvents()
+  ]);
+  if (user?.id !== activeUserId) return;
+  const locationResults = await Promise.allSettled([loadFamilyLocations()]);
+  const failedRefresh = [...refreshResults, ...locationResults]
+    .find(result => result.status === 'rejected');
+  if (failedRefresh?.status === 'rejected') throw failedRefresh.reason;
+}
+
+function setupPullToRefresh() {
+  const indicator = document.createElement('div');
+  indicator.className = 'pull-refresh-indicator';
+  indicator.setAttribute('role', 'status');
+  indicator.setAttribute('aria-live', 'polite');
+  indicator.setAttribute('aria-label', 'Pull down to refresh');
+  indicator.setAttribute('aria-hidden', 'true');
+  indicator.innerHTML = '<span class="pull-refresh-ring" aria-hidden="true"></span>';
+  document.body.append(indicator);
+
+  const ignoredStartTargets = [
+    '.topbar',
+    '.home-calendar-handle',
+    '.calendar-overlay-grab',
+    '.calendar-overlay-open',
+    '.calendar-overlay-closing',
+    'button',
+    'a',
+    'input',
+    'textarea',
+    'select',
+    '[contenteditable="true"]',
+    '.leaflet-container',
+    '.map-container',
+    '.family-message-list',
+    '.floating-launcher',
+    '.floating-mini-root',
+    '#splash:not(.hidden)'
+  ].join(',');
+  const pullThreshold = 72;
+  let gesture = null;
+  let refreshing = false;
+
+  function pageIsAtTop() {
+    return window.scrollY === 0
+      && document.documentElement.scrollTop === 0
+      && document.body.scrollTop === 0;
+  }
+
+  function hideIndicator() {
+    indicator.classList.remove('is-visible', 'is-refreshing');
+    indicator.setAttribute('aria-hidden', 'true');
+    indicator.setAttribute('aria-label', 'Pull down to refresh');
+    indicator.style.removeProperty('--pull-refresh-offset');
+  }
+
+  async function runRefresh() {
+    refreshing = true;
+    indicator.classList.add('is-visible', 'is-refreshing');
+    indicator.setAttribute('aria-hidden', 'false');
+    indicator.setAttribute('aria-label', 'Refreshing family data');
+    indicator.style.removeProperty('--pull-refresh-offset');
+    const [refreshResult] = await Promise.allSettled([
+      refreshActiveSupabaseData(),
+      new Promise(resolve => window.setTimeout(resolve, 2000))
+    ]);
+    if (refreshResult.status === 'rejected') {
+      window.toast(`FamGuard could not refresh: ${refreshResult.reason instanceof Error ? refreshResult.reason.message : String(refreshResult.reason)}`);
+    }
+    refreshing = false;
+    hideIndicator();
+  }
+
+  document.addEventListener('touchstart', event => {
+    if (refreshing || gesture || event.touches.length !== 1 || !pageIsAtTop()) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || target.closest(ignoredStartTargets)) return;
+    const touch = event.touches[0];
+    gesture = {
+      identifier: touch.identifier,
+      startX: touch.clientX,
+      startY: touch.clientY,
+      distance: 0
+    };
+  }, { passive: true });
+
+  document.addEventListener('touchmove', event => {
+    if (!gesture || refreshing) return;
+    const touch = Array.from(event.touches).find(item => item.identifier === gesture.identifier);
+    if (!touch) return;
+    const distance = touch.clientY - gesture.startY;
+    if (!pageIsAtTop() || distance <= 0 || Math.abs(touch.clientX - gesture.startX) > distance) {
+      gesture = null;
+      hideIndicator();
+      return;
+    }
+    gesture.distance = distance;
+    if (distance > 8) event.preventDefault();
+    if (distance > 12) {
+      indicator.classList.add('is-visible');
+      indicator.setAttribute('aria-hidden', 'false');
+      indicator.style.setProperty('--pull-refresh-offset', `${Math.min((distance - 12) * 0.82, 58)}px`);
+    }
+  }, { passive: false });
+
+  document.addEventListener('touchend', event => {
+    if (!gesture || refreshing) return;
+    const ended = Array.from(event.changedTouches).some(item => item.identifier === gesture.identifier);
+    if (!ended) return;
+    const shouldRefresh = gesture.distance >= pullThreshold && pageIsAtTop();
+    gesture = null;
+    if (shouldRefresh) void runRefresh();
+    else hideIndicator();
+  }, { passive: true });
+
+  document.addEventListener('touchcancel', () => {
+    gesture = null;
+    if (!refreshing) hideIndicator();
+  }, { passive: true });
+}
+
+setupPullToRefresh();
+
 window.addEventListener('famguard:view-changed', event => {
   if (event.detail?.view === 'location' && liveMap) {
     requestAnimationFrame(() => liveMap.invalidateSize({ pan: false }));
