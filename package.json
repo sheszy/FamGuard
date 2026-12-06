@@ -18,7 +18,8 @@
     "@capacitor/core": "^6.2.3",
     "@capacitor/geolocation": "^6.1.1",
     "@supabase/server": "^1.9.2",
-    "@supabase/supabase-js": "^2.57.4"
+    "@supabase/supabase-js": "^2.57.4",
+    "leaflet": "^1.9.4"
   },
   "devDependencies": {
     "@capacitor/cli": "^6.2.3",

@@ -182,6 +182,7 @@ $$;
 create table if not exists public.user_profiles (
   user_id uuid primary key references auth.users(id) on delete cascade,
   display_name text not null check (char_length(display_name) between 1 and 80),
+  avatar_url text,
   phone text check (phone is null or char_length(phone) between 7 and 32),
   relationship text not null check (relationship in (
     'mother', 'father', 'guardian', 'son', 'daughter', 'child',
@@ -198,6 +199,7 @@ create table if not exists public.user_profiles (
 
 alter table public.user_profiles
   add column if not exists notification_sound text not null default 'urgent-siren';
+alter table public.user_profiles add column if not exists avatar_url text;
 
 do $$
 begin
@@ -250,6 +252,18 @@ create table if not exists public.family_connections (
   primary key (member_a, member_b),
   check (member_a < member_b)
 );
+
+create table if not exists public.family_messages (
+  id uuid primary key default gen_random_uuid(),
+  sender_id uuid not null references auth.users(id) on delete cascade,
+  content text not null check (char_length(content) between 1 and 2000),
+  created_at timestamptz not null default now()
+);
+
+create index if not exists family_messages_created_at_idx
+  on public.family_messages (created_at desc);
+create index if not exists family_messages_sender_created_idx
+  on public.family_messages (sender_id, created_at desc);
 
 drop policy if exists "Users manage their own SOS records" on public.family_alerts;
 drop policy if exists "Users insert targeted family alerts" on public.family_alerts;
@@ -319,6 +333,7 @@ create trigger touch_location_updated_at
 alter table public.user_profiles enable row level security;
 alter table public.family_requests enable row level security;
 alter table public.family_connections enable row level security;
+alter table public.family_messages enable row level security;
 
 drop policy if exists "Users read their own profile" on public.user_profiles;
 create policy "Users read their own profile"
@@ -345,6 +360,77 @@ drop policy if exists "Users read their family connections" on public.family_con
 create policy "Users read their family connections"
   on public.family_connections for select to authenticated
   using ((select auth.uid()) in (member_a, member_b));
+
+drop policy if exists "Connected family can read messages" on public.family_messages;
+create policy "Connected family can read messages"
+  on public.family_messages for select to authenticated
+  using (
+    sender_id = (select auth.uid())
+    or exists (
+      select 1 from public.family_connections c
+      where (c.member_a = sender_id and c.member_b = (select auth.uid()))
+        or (c.member_b = sender_id and c.member_a = (select auth.uid()))
+    )
+  );
+
+drop policy if exists "Connected family can send messages" on public.family_messages;
+create policy "Connected family can send messages"
+  on public.family_messages for insert to authenticated
+  with check (
+    sender_id = (select auth.uid())
+    and exists (
+      select 1 from public.family_connections c
+      where (c.member_a = (select auth.uid()) and c.member_b <> (select auth.uid()))
+        or (c.member_b = (select auth.uid()) and c.member_a <> (select auth.uid()))
+    )
+  );
+
+drop policy if exists "Users delete their own family messages" on public.family_messages;
+create policy "Users delete their own family messages"
+  on public.family_messages for delete to authenticated
+  using (sender_id = (select auth.uid()));
+revoke all on public.family_messages from public, anon;
+grant select, insert, delete on public.family_messages to authenticated;
+
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('family-avatars', 'family-avatars', true, 5242880, array['image/jpeg'])
+on conflict (id) do update
+  set public = excluded.public,
+      file_size_limit = excluded.file_size_limit,
+      allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Users upload their own family avatar" on storage.objects;
+create policy "Users upload their own family avatar"
+  on storage.objects for insert to authenticated
+  with check (
+    bucket_id = 'family-avatars'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+  );
+
+drop policy if exists "Users update their own family avatar" on storage.objects;
+create policy "Users update their own family avatar"
+  on storage.objects for update to authenticated
+  using (
+    bucket_id = 'family-avatars'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+  )
+  with check (
+    bucket_id = 'family-avatars'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+  );
+
+drop policy if exists "Users delete their own family avatar" on storage.objects;
+create policy "Users delete their own family avatar"
+  on storage.objects for delete to authenticated
+  using (
+    bucket_id = 'family-avatars'
+    and (storage.foldername(name))[1] = (select auth.uid())::text
+  );
+
+drop policy if exists "Authenticated users read family avatars" on storage.objects;
+create policy "Authenticated users read family avatars"
+  on storage.objects for select to authenticated
+  using (bucket_id = 'family-avatars');
 
 create or replace function public.can_view_family_location(p_owner_id uuid)
 returns boolean
@@ -515,14 +601,15 @@ begin
 end;
 $$;
 
-create or replace function public.get_family_members()
-returns table(member_id uuid, display_name text, relationship text, sharing_location boolean, connected_at timestamptz)
+drop function if exists public.get_family_members();
+create function public.get_family_members()
+returns table(member_id uuid, display_name text, relationship text, sharing_location boolean, connected_at timestamptz, avatar_url text)
 language sql
 stable
 security definer
 set search_path = ''
 as $$
-  select p.user_id, p.display_name, p.relationship, p.share_location, c.created_at
+  select p.user_id, p.display_name, p.relationship, p.share_location, c.created_at, p.avatar_url
   from public.family_connections c
   join public.user_profiles p
     on p.user_id = case when c.member_a = auth.uid() then c.member_b else c.member_a end
@@ -633,6 +720,12 @@ begin
       where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'family_connections'
     ) then
       alter publication supabase_realtime add table public.family_connections;
+    end if;
+    if not exists (
+      select 1 from pg_publication_tables
+      where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'family_messages'
+    ) then
+      alter publication supabase_realtime add table public.family_messages;
     end if;
   end if;
 end;

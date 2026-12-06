@@ -83,8 +83,12 @@ let familyRefreshTimer;
 let sessionLoadSequence = 0;
 let registeredPushUserId = null;
 let profilePromptUserId = null;
-let selectedLocationUserId = null;
-let mappedLocationVersion = '';
+let leaflet = null;
+let liveMap = null;
+let liveMapLoad = null;
+let familyMarkerLayer = null;
+let mapRenderSequence = 0;
+let familyMessages = [];
 let incomingSosAlerts = new Map();
 let activeSosBannerId = null;
 let currentSession = null;
@@ -484,6 +488,103 @@ function birthdayAndAge(value) {
   return `${birthday.toLocaleDateString()} · age ${age} (private)`;
 }
 
+function showInitialsInsteadOfPhotos() {
+  return document.getElementById('show-initials-toggle')?.checked ?? true;
+}
+
+function initialsFor(name) {
+  return (name || 'FamGuard').trim().split(/\s+/).slice(0, 2)
+    .map(part => part[0] || '').join('').toUpperCase() || 'FG';
+}
+
+function usableAvatarUrl(value, { allowBlob = false } = {}) {
+  if (!value) return '';
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' || url.protocol === 'http:' || allowBlob && url.protocol === 'blob:'
+      ? url.href
+      : '';
+  } catch {
+    return '';
+  }
+}
+
+function renderAvatar(element, name, avatarUrl, { forcePhoto = false } = {}) {
+  if (!element) return;
+  const initials = initialsFor(name);
+  const imageUrl = !forcePhoto && showInitialsInsteadOfPhotos()
+    ? ''
+    : usableAvatarUrl(avatarUrl, { allowBlob: forcePhoto });
+  element.replaceChildren();
+  element.classList.toggle('has-photo', Boolean(imageUrl));
+  if (!imageUrl) {
+    element.textContent = initials;
+    return;
+  }
+  const image = document.createElement('img');
+  image.src = imageUrl;
+  image.alt = `${name || 'Family member'} profile photo`;
+  image.loading = 'lazy';
+  image.addEventListener('load', () => {
+    if (imageUrl.startsWith('blob:')) URL.revokeObjectURL(imageUrl);
+  }, { once: true });
+  image.addEventListener('error', () => {
+    if (imageUrl.startsWith('blob:')) URL.revokeObjectURL(imageUrl);
+    element.classList.remove('has-photo');
+    element.replaceChildren(document.createTextNode(initials));
+  }, { once: true });
+  element.append(image);
+}
+
+async function compressAvatar(file) {
+  if (!file.type.startsWith('image/')) throw new Error('Choose an image file for your profile photo.');
+  if (file.size > 12 * 1024 * 1024) throw new Error('Choose a photo smaller than 12 MB.');
+  let image;
+  if (typeof createImageBitmap === 'function') {
+    image = await createImageBitmap(file);
+  } else {
+    image = await new Promise((resolve, reject) => {
+      const element = new Image();
+      const objectUrl = URL.createObjectURL(file);
+      element.onload = () => resolve(element);
+      element.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('The selected photo could not be opened.'));
+      };
+      element.src = objectUrl;
+    });
+  }
+  try {
+    const size = Math.min(image.width, image.height);
+    const sourceX = Math.floor((image.width - size) / 2);
+    const sourceY = Math.floor((image.height - size) / 2);
+    const canvas = document.createElement('canvas');
+    canvas.width = 512;
+    canvas.height = 512;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Your browser could not prepare the profile photo.');
+    context.drawImage(image, sourceX, sourceY, size, size, 0, 0, 512, 512);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+    if (!blob) throw new Error('Your browser could not compress the profile photo.');
+    return blob;
+  } finally {
+    image.close?.();
+    if (image.src?.startsWith('blob:')) URL.revokeObjectURL(image.src);
+  }
+}
+
+async function uploadAvatar(userId, blob) {
+  const path = `${userId}/avatar.jpg`;
+  const { error } = await supabase.storage.from('family-avatars').upload(path, blob, {
+    cacheControl: '0',
+    contentType: 'image/jpeg',
+    upsert: true
+  });
+  if (error) throw new Error(`Profile photo upload failed: ${error.message}`);
+  const { data } = supabase.storage.from('family-avatars').getPublicUrl(path);
+  return `${data.publicUrl}?v=${Date.now()}`;
+}
+
 function renderProfile() {
   const displayName = profile?.display_name || '';
   document.getElementById('profile-name').textContent = profile?.display_name || 'Sign in to set up your profile.';
@@ -499,9 +600,9 @@ function renderProfile() {
     ? `WELCOME, ${displayName.toLocaleUpperCase()}`
     : 'WELCOME TO FAMGUARD';
   document.querySelector('.welcome-copy p').textContent = 'Connect with trusted people and choose what you share.';
-  document.querySelector('.family-mini .mini-avatar').textContent = displayName
-    ? displayName.split(/\s+/).slice(0, 2).map(part => part[0] || '').join('').toUpperCase()
-    : 'FG';
+  renderAvatar(document.querySelector('.family-mini .mini-avatar'), displayName, profile?.avatar_url);
+  renderAvatar(document.getElementById('family-profile-avatar'), displayName, profile?.avatar_url);
+  renderAvatar(document.getElementById('settings-avatar-preview'), displayName, profile?.avatar_url);
   document.querySelector('.family-mini strong').textContent = displayName || 'FamGuard member';
   document.querySelector('.family-mini small').textContent = profile ? relationshipLabel(profile.relationship) : 'Complete your profile';
   initializeSosSoundPreference();
@@ -516,10 +617,12 @@ function openProfileDialog({ required = false } = {}) {
   const dialogUser = user;
   const today = new Date();
   const todayValue = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  let selectedAvatarBlob = null;
+  let removeAvatar = false;
   window.modal({
     title: required ? 'Set up your FamGuard profile' : 'Edit your profile',
     description: 'Your phone and birthday stay private. Family members only see your name and role.',
-    content: '<label class="eyebrow">Full name<input class="input" id="profile-name-input" autocomplete="name" maxlength="80" required></label><label class="eyebrow">Phone number (optional)<input class="input" id="profile-phone-input" type="tel" autocomplete="tel" maxlength="32"></label><label class="eyebrow">Family role<select class="select" id="profile-role-input" required><option value="">Choose a role</option><option value="mother">Mother</option><option value="father">Father</option><option value="guardian">Guardian</option><option value="son">Son</option><option value="daughter">Daughter</option><option value="child">Child</option><option value="sibling">Sibling</option><option value="grandparent">Grandparent</option><option value="spouse">Spouse / partner</option><option value="friend">Friend</option><option value="other">Other</option></select></label><label class="eyebrow">Birthday (optional; age is calculated and private)<input class="input" id="profile-birthday-input" type="date"></label>',
+    content: '<div class="avatar-picker"><div class="avatar profile-avatar-preview" id="profile-avatar-dialog-preview">FG</div><div><span class="eyebrow">Profile photo (optional)</span><div class="avatar-controls"><button class="btn-secondary" type="button" id="choose-profile-photo">Choose photo</button><button class="btn-secondary" type="button" id="take-profile-photo">Take photo</button><button class="text-link" type="button" id="remove-profile-photo">Remove photo</button></div><input id="profile-avatar-gallery" type="file" accept="image/*"><input id="profile-avatar-camera" type="file" accept="image/*" capture="user"></div></div><label class="eyebrow">Full name<input class="input" id="profile-name-input" autocomplete="name" maxlength="80" required></label><label class="eyebrow">Phone number (optional)<input class="input" id="profile-phone-input" type="tel" autocomplete="tel" maxlength="32"></label><label class="eyebrow">Family role<select class="select" id="profile-role-input" required><option value="">Choose a role</option><option value="mother">Mother</option><option value="father">Father</option><option value="guardian">Guardian</option><option value="son">Son</option><option value="daughter">Daughter</option><option value="child">Child</option><option value="sibling">Sibling</option><option value="grandparent">Grandparent</option><option value="spouse">Spouse / partner</option><option value="friend">Friend</option><option value="other">Other</option></select></label><label class="eyebrow">Birthday (optional; age is calculated and private)<input class="input" id="profile-birthday-input" type="date"></label>',
     confirm: 'Save profile',
     onConfirm: async (box, close) => {
       if (user?.id !== dialogUser.id) {
@@ -544,15 +647,24 @@ function openProfileDialog({ required = false } = {}) {
       }
 
       const activeUser = dialogUser;
+      let avatarUrl = removeAvatar ? null : profile?.avatar_url || null;
+      try {
+        if (selectedAvatarBlob) avatarUrl = await uploadAvatar(activeUser.id, selectedAvatarBlob);
+      } catch (error) {
+        window.toast(error instanceof Error ? error.message : String(error));
+        return;
+      }
+      if (user?.id !== activeUser.id) return;
       const { data, error } = await supabase.from('user_profiles').upsert({
         user_id: activeUser.id,
         display_name: displayName,
+        avatar_url: avatarUrl,
         phone: phone || null,
         relationship,
         birth_date: birthDate,
         updated_at: new Date().toISOString()
       }, { onConflict: 'user_id' })
-        .select('user_id,display_name,phone,relationship,birth_date,family_code,share_location,notification_sound')
+        .select('user_id,display_name,avatar_url,phone,relationship,birth_date,family_code,share_location,notification_sound')
         .single();
       if (error) {
         window.toast(`Profile could not be saved: ${error.message}. Check that supabase/schema.sql has been applied.`);
@@ -561,15 +673,20 @@ function openProfileDialog({ required = false } = {}) {
       if (user?.id !== activeUser.id) return;
 
       profile = data;
+      let avatarCleanupMessage = '';
+      if (removeAvatar) {
+        const { error: removeError } = await supabase.storage.from('family-avatars').remove([`${activeUser.id}/avatar.jpg`]);
+        if (removeError) avatarCleanupMessage = `Profile saved, but the stored photo could not be deleted: ${removeError.message}`;
+      }
       profilePromptUserId = null;
       renderProfile();
       close();
       if (getLocationTrackingPreference(activeUser.id)) startLocationTracking();
-      await Promise.all([loadFamilyData(), loadFamilyLocations()]);
+      await Promise.all([loadFamilyData(), loadFamilyLocations(), loadFamilyMessages()]);
       syncNativeOverlayState();
       subscribeToFamilyUpdates();
       startFamilyRefresh(activeUser.id);
-      window.toast('Your private profile was saved.');
+      window.toast(avatarCleanupMessage || 'Your private profile was saved.');
     }
   });
 
@@ -582,12 +699,41 @@ function openProfileDialog({ required = false } = {}) {
   box.querySelector('#profile-role-input').value = profile?.relationship || '';
   box.querySelector('#profile-birthday-input').value = profile?.birth_date || '';
   box.querySelector('#profile-birthday-input').max = todayValue;
+  const preview = box.querySelector('#profile-avatar-dialog-preview');
+  renderAvatar(preview, profile?.display_name || user.user_metadata?.full_name || user.user_metadata?.name, profile?.avatar_url);
+  const gallery = box.querySelector('#profile-avatar-gallery');
+  const camera = box.querySelector('#profile-avatar-camera');
+  box.querySelector('#choose-profile-photo').addEventListener('click', () => gallery.click());
+  box.querySelector('#take-profile-photo').addEventListener('click', () => camera.click());
+  box.querySelector('#remove-profile-photo').hidden = !profile?.avatar_url;
+  const onPhotoSelected = async event => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      selectedAvatarBlob = await compressAvatar(file);
+      removeAvatar = false;
+      renderAvatar(preview, profile?.display_name || user.user_metadata?.full_name || user.user_metadata?.name, URL.createObjectURL(selectedAvatarBlob), { forcePhoto: true });
+      box.querySelector('#remove-profile-photo').hidden = false;
+    } catch (error) {
+      window.toast(error instanceof Error ? error.message : String(error));
+    } finally {
+      event.target.value = '';
+    }
+  };
+  gallery.addEventListener('change', event => void onPhotoSelected(event));
+  camera.addEventListener('change', event => void onPhotoSelected(event));
+  box.querySelector('#remove-profile-photo').addEventListener('click', () => {
+    selectedAvatarBlob = null;
+    removeAvatar = true;
+    renderAvatar(preview, profile?.display_name || user.user_metadata?.full_name || user.user_metadata?.name, '');
+    box.querySelector('#remove-profile-photo').hidden = true;
+  });
 }
 
 async function loadProfile({ promptOnMissing = true } = {}) {
   const activeUser = user;
   const { data, error } = await supabase.from('user_profiles')
-    .select('user_id,display_name,phone,relationship,birth_date,family_code,share_location,notification_sound')
+    .select('user_id,display_name,avatar_url,phone,relationship,birth_date,family_code,share_location,notification_sound')
     .maybeSingle();
   if (user?.id !== activeUser?.id) return false;
   if (error) {
@@ -643,6 +789,9 @@ function renderFamilyMembers() {
   familyMembers.forEach(member => {
     const row = document.createElement('div');
     row.className = 'family-data-item';
+    const rowAvatar = document.createElement('span');
+    rowAvatar.className = 'avatar';
+    renderAvatar(rowAvatar, member.display_name, member.avatar_url);
     const copy = document.createElement('div');
     copy.className = 'family-data-copy';
     const name = document.createElement('strong');
@@ -650,7 +799,7 @@ function renderFamilyMembers() {
     const detail = document.createElement('small');
     detail.textContent = `${relationshipLabel(member.relationship)} · Location sharing ${member.sharing_location ? 'enabled' : 'off'}`;
     copy.append(name, detail);
-    row.append(copy);
+    row.append(rowAvatar, copy);
     list.append(row);
 
     const preview = document.createElement('button');
@@ -658,7 +807,7 @@ function renderFamilyMembers() {
     preview.type = 'button';
     const avatar = document.createElement('span');
     avatar.className = 'avatar';
-    avatar.textContent = member.display_name.split(/\s+/).slice(0, 2).map(part => part[0] || '').join('').toUpperCase();
+    renderAvatar(avatar, member.display_name, member.avatar_url);
     const previewCopy = document.createElement('span');
     const previewName = document.createElement('span');
     previewName.className = 'person-name';
@@ -683,6 +832,7 @@ async function respondToFamilyRequest(requestId, accept) {
     return;
   }
   await Promise.all([loadFamilyData(), loadFamilyLocations()]);
+  await loadFamilyMessages();
   window.toast(accept ? 'Family connection accepted.' : 'Family request declined.');
 }
 
@@ -742,6 +892,7 @@ async function loadFamilyData() {
     familyRequests = [];
     renderFamilyMembers();
     renderFamilyRequests();
+    renderFamilyMessages([]);
     return false;
   }
 
@@ -761,43 +912,94 @@ async function loadFamilyData() {
   familyRequests = requestsResult.data || [];
   renderFamilyMembers();
   renderFamilyRequests();
+  renderFamilyMessages();
   syncNativeOverlayState();
   return true;
 }
 
 function hideLocationMap() {
-  const map = document.getElementById('live-map');
-  map.hidden = true;
-  map.removeAttribute('src');
-  mappedLocationVersion = '';
+  mapRenderSequence += 1;
+  document.getElementById('live-map-empty').hidden = false;
+  if (familyMarkerLayer) familyMarkerLayer.clearLayers();
 }
 
-function showLocationOnMap(location, name, { force = false } = {}) {
+async function ensureLiveMap() {
+  if (liveMap) return liveMap;
+  if (!liveMapLoad) {
+    liveMapLoad = Promise.all([import('leaflet'), import('leaflet/dist/leaflet.css')])
+      .then(([leafletModule]) => {
+        leaflet = leafletModule.default;
+        liveMap = leaflet.map('live-map', { zoomControl: true, preferCanvas: true }).setView([0, 0], 2);
+        leaflet.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+          maxZoom: 19,
+          attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+        }).addTo(liveMap);
+        familyMarkerLayer = leaflet.layerGroup().addTo(liveMap);
+        return liveMap;
+      })
+      .catch(error => {
+        liveMapLoad = null;
+        throw error;
+      });
+  }
+  return liveMapLoad;
+}
+
+function addFamilyLocationMarker(member, location) {
+  const markerElement = document.createElement('span');
+  markerElement.className = `family-map-pin${member.user_id === user?.id ? ' is-self' : ''}`;
+  renderAvatar(markerElement, member.display_name, member.avatar_url);
+  const marker = leaflet.marker([Number(location.latitude), Number(location.longitude)], {
+    title: member.display_name,
+    icon: leaflet.divIcon({
+      className: 'family-map-pin-icon',
+      html: markerElement.outerHTML,
+      iconSize: [48, 48],
+      iconAnchor: [24, 24]
+    })
+  }).addTo(familyMarkerLayer);
+  const popup = document.createElement('div');
+  const name = document.createElement('strong');
+  name.textContent = member.display_name;
+  const updated = document.createElement('small');
+  updated.textContent = `Updated ${new Date(location.updated_at).toLocaleTimeString()}`;
+  popup.append(name, document.createElement('br'), updated);
+  marker.bindPopup(popup);
+}
+
+async function updateFamilyLocationMap(activeLocations) {
+  const mapVersion = ++mapRenderSequence;
+  const activeUserId = user?.id;
+  const map = await ensureLiveMap();
+  if (mapVersion !== mapRenderSequence || user?.id !== activeUserId) return;
+  document.getElementById('live-map-empty').hidden = true;
+  familyMarkerLayer.clearLayers();
+  activeLocations.forEach(({ member, location }) => addFamilyLocationMarker(member, location));
+  const points = activeLocations.map(({ location }) => [Number(location.latitude), Number(location.longitude)]);
+  if (points.length === 1) map.setView(points[0], 15, { animate: true, duration: 0.45 });
+  else map.fitBounds(leaflet.latLngBounds(points), { padding: [40, 40], maxZoom: 15, animate: true, duration: 0.45 });
+  requestAnimationFrame(() => map.invalidateSize({ pan: false }));
+}
+
+async function showLocationOnMap(location, name) {
   const latitude = Number(location.latitude);
   const longitude = Number(location.longitude);
   if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
-
-  const map = document.getElementById('live-map');
-  const version = `${location.user_id}:${latitude.toFixed(5)}:${longitude.toFixed(5)}`;
-  const now = Date.now();
-  const shouldReload = force || map.hidden || version !== mappedLocationVersion
-    && (location.user_id !== selectedLocationUserId || now - map.dataset.loadedAt > 60000);
-  selectedLocationUserId = location.user_id;
-  if (shouldReload) {
-      const latitudeDelta = 0.008;
-      const longitudeDelta = 0.008;
-    const bounds = [
-        Math.max(-180, longitude - longitudeDelta),
-        Math.max(-90, latitude - latitudeDelta),
-        Math.min(180, longitude + longitudeDelta),
-        Math.min(90, latitude + latitudeDelta)
-    ].map(value => value.toFixed(6)).join(',');
-    map.src = `https://www.openstreetmap.org/export/embed.html?bbox=${bounds}&layer=mapnik&marker=${latitude.toFixed(6)}%2C${longitude.toFixed(6)}`;
-    map.dataset.loadedAt = String(now);
-    mappedLocationVersion = version;
-  }
-  map.title = `${name}’s location on OpenStreetMap`;
-  map.hidden = false;
+  const mapVersion = ++mapRenderSequence;
+  const activeUserId = user?.id;
+  const member = familyMembers.find(item => item.member_id === location.user_id);
+  const person = {
+    user_id: location.user_id,
+    display_name: name,
+    avatar_url: location.user_id === user?.id ? profile?.avatar_url : member?.avatar_url
+  };
+  const map = await ensureLiveMap();
+  if (mapVersion !== mapRenderSequence || user?.id !== activeUserId) return;
+  document.getElementById('live-map-empty').hidden = true;
+  familyMarkerLayer.clearLayers();
+  addFamilyLocationMarker(person, { ...location, updated_at: location.updated_at || new Date().toISOString() });
+  map.setView([latitude, longitude], 16, { animate: true, duration: 0.45 });
+  requestAnimationFrame(() => map.invalidateSize({ pan: false }));
 }
 
 function renderFamilyLocations() {
@@ -815,10 +1017,12 @@ function renderFamilyLocations() {
 
   const entries = [{
     user_id: user.id,
-    display_name: `${profile.display_name} (you)`,
+    display_name: profile.display_name,
     relationship: profile.relationship,
-    sharing_location: profile.share_location
+    sharing_location: profile.share_location,
+    avatar_url: profile.avatar_url
   }, ...familyMembers.map(member => ({ ...member, user_id: member.member_id }))];
+  const activeLocations = [];
   entries.forEach(member => {
     const location = sharedLocations.find(row => row.user_id === member.user_id);
     const row = document.createElement('div');
@@ -826,7 +1030,7 @@ function renderFamilyLocations() {
     const copy = document.createElement('div');
     copy.className = 'family-data-copy';
     const name = document.createElement('strong');
-    name.textContent = member.display_name;
+    name.textContent = member.user_id === user.id ? `${member.display_name} (you)` : member.display_name;
     const detail = document.createElement('small');
     detail.textContent = location
       ? `Updated ${new Date(location.updated_at).toLocaleTimeString()}`
@@ -836,33 +1040,24 @@ function renderFamilyLocations() {
           ? 'Sharing enabled; waiting for a fresh location'
           : 'Location sharing is off';
     copy.append(name, detail);
-    row.append(copy);
-    if (location) {
-      const show = document.createElement('button');
-      show.className = 'text-link';
-      show.type = 'button';
-      show.textContent = 'Show on map';
-      show.addEventListener('click', () => showLocationOnMap(location, member.display_name, { force: true }));
-      row.append(show);
-    }
+    const avatar = document.createElement('span');
+    avatar.className = 'avatar';
+    renderAvatar(avatar, member.display_name, member.avatar_url);
+    row.append(avatar, copy);
     list.append(row);
+    if (location) activeLocations.push({ member, location });
   });
 
-  const current = sharedLocations.find(row => row.user_id === selectedLocationUserId);
-  if (selectedLocationUserId && !current) selectedLocationUserId = null;
-  const selected = current && entries.find(entry => entry.user_id === selectedLocationUserId);
-  if (current && selected) {
-    showLocationOnMap(current, selected.display_name);
+  if (!activeLocations.length) {
+    hideLocationMap();
     return;
   }
 
-  const defaultLocation = sharedLocations.find(row => row.user_id === user.id)
-    || familyMembers
-      .map(member => sharedLocations.find(row => row.user_id === member.member_id))
-      .find(Boolean);
-  const defaultMember = defaultLocation && entries.find(entry => entry.user_id === defaultLocation.user_id);
-  if (defaultLocation && defaultMember) showLocationOnMap(defaultLocation, defaultMember.display_name);
-  else hideLocationMap();
+  void updateFamilyLocationMap(activeLocations).catch(error => {
+    const message = error instanceof Error ? error.message : String(error);
+    locationUpdateStatus.textContent = `The map could not be loaded: ${message}`;
+    window.toast(`The family location map could not be loaded: ${message}`);
+  });
 }
 
 async function loadFamilyLocations({ silent = false } = {}) {
@@ -890,6 +1085,114 @@ async function loadFamilyLocations({ silent = false } = {}) {
   renderFamilyLocations();
   syncNativeOverlayState();
   return true;
+}
+
+function renderFamilyMessages(rows = familyMessages, statusMessage) {
+  const list = document.getElementById('family-message-list');
+  const status = document.getElementById('family-chat-status');
+  const count = document.getElementById('family-chat-count');
+  const input = document.getElementById('family-message-input');
+  const send = document.querySelector('#family-message-form button[type="submit"]');
+  const ready = Boolean(user && profile && familyMembers.length);
+  input.disabled = !ready;
+  send.disabled = !ready;
+  count.textContent = `${familyMembers.length} member${familyMembers.length === 1 ? '' : 's'}`;
+  status.textContent = statusMessage || (!user || !profile
+    ? 'Sign in and complete your profile to start chatting.'
+    : !familyMembers.length
+      ? 'Connect with accepted family members to start chatting.'
+      : 'Messages are shared with your accepted family connections.');
+  list.replaceChildren();
+  if (!rows.length) {
+    const empty = document.createElement('p');
+    empty.className = 'family-chat-empty';
+    empty.textContent = ready ? 'No messages yet. Send the first one to your family.' : 'Your accepted family messages will appear here.';
+    list.append(empty);
+    return;
+  }
+
+  rows.forEach(message => {
+    const isOwn = message.sender_id === user?.id;
+    const sender = isOwn
+      ? profile
+      : familyMembers.find(member => member.member_id === message.sender_id);
+    const senderName = sender?.display_name || 'Family member';
+    const row = document.createElement('article');
+    row.className = `family-message${isOwn ? ' sent' : ''}`;
+    const avatar = document.createElement('span');
+    avatar.className = 'family-chat-avatar';
+    renderAvatar(avatar, senderName, sender?.avatar_url);
+    const body = document.createElement('div');
+    body.className = 'family-message-body';
+    const name = document.createElement('span');
+    name.className = 'family-message-name';
+    name.textContent = isOwn ? 'You' : senderName;
+    const bubble = document.createElement('div');
+    bubble.className = 'family-message-bubble';
+    bubble.textContent = message.content;
+    const time = document.createElement('time');
+    time.dateTime = message.created_at;
+    time.textContent = new Date(message.created_at).toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit'
+    });
+    body.append(name, bubble, time);
+    row.append(avatar, body);
+    list.append(row);
+  });
+  list.scrollTop = list.scrollHeight;
+}
+
+async function loadFamilyMessages({ silent = false } = {}) {
+  if (!user || !profile || !supabase) {
+    familyMessages = [];
+    renderFamilyMessages([]);
+    return false;
+  }
+  const activeUserId = user.id;
+  const { data, error } = await supabase.from('family_messages')
+    .select('id,sender_id,content,created_at')
+    .order('created_at', { ascending: false })
+    .limit(200);
+  if (user?.id !== activeUserId) return false;
+  if (error) {
+    renderFamilyMessages([], `Chat could not be loaded: ${error.message}`);
+    if (!silent) window.toast('Family chat is unavailable. Apply the updated supabase/schema.sql.');
+    return false;
+  }
+  familyMessages = (data || []).reverse();
+  renderFamilyMessages();
+  return true;
+}
+
+async function sendFamilyMessage(event) {
+  event.preventDefault();
+  const input = document.getElementById('family-message-input');
+  const content = input.value.trim();
+  if (!content) return;
+  if (!user || !profile || !familyMembers.length || !supabase) {
+    window.toast('Connect with accepted family members before sending a message.');
+    return;
+  }
+  const senderId = user.id;
+  const sendButton = document.querySelector('#family-message-form button[type="submit"]');
+  sendButton.disabled = true;
+  const { error } = await supabase.from('family_messages').insert({
+    sender_id: senderId,
+    content
+  });
+  if (error) {
+    sendButton.disabled = false;
+    window.toast(`Message could not be sent: ${error.message}`);
+    return;
+  }
+  if (user?.id !== senderId) return;
+  input.value = '';
+  await loadFamilyMessages({ silent: true });
+  sendButton.disabled = false;
+  input.focus();
 }
 
 async function updateLocationSharing() {
@@ -987,10 +1290,13 @@ function subscribeToFamilyUpdates() {
       void loadFamilyData();
     })
     .on('postgres_changes', { event: '*', schema: 'public', table: 'family_connections' }, () => {
-      void Promise.all([loadFamilyData(), loadFamilyLocations({ silent: true })]);
+      void Promise.all([loadFamilyData(), loadFamilyLocations({ silent: true }), loadFamilyMessages({ silent: true })]);
     })
     .on('postgres_changes', { event: '*', schema: 'public', table: 'locations' }, () => {
       void loadFamilyLocations({ silent: true });
+    })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'family_messages' }, () => {
+      void loadFamilyMessages({ silent: true });
     })
     .subscribe();
 }
@@ -1356,11 +1662,13 @@ function showIncomingSosAlert(alert, { notify = true, vibrate = true } = {}) {
 function viewSosOnMap(alert) {
   document.querySelector('.main-nav [data-view="location"]')?.click();
   const senderName = alertSenderName(alert);
-  showLocationOnMap({
+  void showLocationOnMap({
     user_id: alert.user_id,
     latitude: alert.latitude,
     longitude: alert.longitude
-  }, senderName, { force: true });
+  }, senderName).catch(error => {
+    window.toast(`The SOS location could not be shown on the map: ${error instanceof Error ? error.message : String(error)}`);
+  });
 }
 
 async function acknowledgeSosAlert(alertId) {
@@ -1476,8 +1784,8 @@ async function loadSession(session) {
     familyMembers = [];
     familyRequests = [];
     sharedLocations = [];
+    familyMessages = [];
     profilePromptUserId = null;
-    selectedLocationUserId = null;
     incomingSosAlerts.clear();
     activeSosBannerId = null;
     stopNotificationSound();
@@ -1508,6 +1816,7 @@ async function loadSession(session) {
     renderFamilyMembers();
     renderFamilyRequests();
     renderFamilyLocations();
+    renderFamilyMessages([]);
     syncNativeOverlayState();
     return;
   }
@@ -1536,12 +1845,15 @@ async function loadSession(session) {
     if (loadSequence !== sessionLoadSequence) return;
     await loadFamilyLocations();
     if (loadSequence !== sessionLoadSequence) return;
+    await loadFamilyMessages();
+    if (loadSequence !== sessionLoadSequence) return;
     subscribeToFamilyUpdates();
     startFamilyRefresh(user.id);
   } else {
     renderFamilyMembers();
     renderFamilyRequests();
     renderFamilyLocations();
+    renderFamilyMessages([]);
   }
   subscribeToAlerts();
   handleSosDeepLink();
@@ -1832,8 +2144,10 @@ window.addEventListener('beforeinstallprompt', event => {
 document.getElementById('sos-button').addEventListener('click', sendSos);
 document.getElementById('account-button').addEventListener('click', openAccountDialog);
 document.getElementById('edit-profile').addEventListener('click', () => openProfileDialog());
+document.getElementById('settings-edit-profile').addEventListener('click', () => openProfileDialog());
 document.getElementById('copy-family-code').addEventListener('click', copyFamilyCode);
 document.getElementById('family-code-form').addEventListener('submit', event => void submitFamilyCode(event));
+document.getElementById('family-message-form').addEventListener('submit', event => void sendFamilyMessage(event));
 shareLocationToggle.addEventListener('change', updateLocationSharing);
 locationToggle.addEventListener('change', () => {
   setLocationTrackingPreference(locationToggle.checked);
@@ -1857,6 +2171,17 @@ document.getElementById('sign-out-button').addEventListener('click', async () =>
   if (error) window.toast(error.message);
 });
 document.getElementById('enable-notifications').addEventListener('click', requestNotifications);
+window.addEventListener('famguard:view-changed', event => {
+  if (event.detail?.view === 'location' && liveMap) {
+    requestAnimationFrame(() => liveMap.invalidateSize({ pan: false }));
+  }
+});
+window.addEventListener('famguard:avatar-preference-changed', () => {
+  renderProfile();
+  renderFamilyMembers();
+  renderFamilyLocations();
+  renderFamilyMessages();
+});
 window.addEventListener('focus', updateNotificationPermissionStatus);
 void App.addListener('appStateChange', ({ isActive }) => {
   if (!isActive || !user) return;
