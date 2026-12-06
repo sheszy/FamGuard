@@ -510,6 +510,50 @@ function usableAvatarUrl(value, { allowBlob = false } = {}) {
   }
 }
 
+const signedAvatarUrlCache = new Map();
+
+async function createSignedAvatarUrl(path) {
+  if (!supabase) return '';
+  const cached = signedAvatarUrlCache.get(path);
+  if (cached && cached.expiresAt > Date.now()) return cached.url;
+
+  try {
+    const expiresIn = 60 * 60 * 24 * 365;
+    const { data, error } = await supabase.storage.from('family-avatars').createSignedUrl(path, expiresIn);
+    if (error) throw error;
+    if (!data?.signedUrl) throw new Error('Supabase did not return a signed profile photo URL.');
+    const signedUrl = new URL(data.signedUrl);
+    signedUrl.searchParams.set('t', String(Date.now()));
+    const result = signedUrl.href;
+    signedAvatarUrlCache.set(path, { url: result, expiresAt: Date.now() + expiresIn * 1000 - 60000 });
+    return result;
+  } catch (error) {
+    console.error('Could not create a signed profile photo URL.', error);
+    return '';
+  }
+}
+
+async function getSignedAvatarUrl(avatarUrl) {
+  if (!supabase || typeof avatarUrl !== 'string') return '';
+  let url;
+  try {
+    url = new URL(avatarUrl);
+  } catch {
+    return '';
+  }
+  const match = url.pathname.match(/\/storage\/v1\/object\/(?:public|sign)\/family-avatars\/(.+)$/);
+  if (!match) return '';
+
+  let path;
+  try {
+    path = match[1].split('/').map(decodeURIComponent).join('/');
+  } catch (error) {
+    console.error('Could not decode the profile photo storage path.', error);
+    return '';
+  }
+  return createSignedAvatarUrl(path);
+}
+
 function renderAvatar(element, name, avatarUrl, { forcePhoto = false } = {}) {
   if (!element) return;
   const initials = initialsFor(name);
@@ -531,9 +575,28 @@ function renderAvatar(element, name, avatarUrl, { forcePhoto = false } = {}) {
   }, { once: true });
   image.addEventListener('error', () => {
     if (imageUrl.startsWith('blob:')) URL.revokeObjectURL(imageUrl);
+    if (!imageUrl.startsWith('blob:') && image.dataset.signedFallback === 'active') {
+      element.classList.remove('has-photo');
+      element.replaceChildren(document.createTextNode(initials));
+      return;
+    }
+    if (!imageUrl.startsWith('blob:') && !image.dataset.signedFallback) {
+      image.dataset.signedFallback = 'pending';
+      void getSignedAvatarUrl(avatarUrl).then(signedUrl => {
+        if (image.parentElement !== element) return;
+        if (signedUrl && signedUrl !== imageUrl) {
+          image.dataset.signedFallback = 'active';
+          image.src = signedUrl;
+          return;
+        }
+        element.classList.remove('has-photo');
+        element.replaceChildren(document.createTextNode(initials));
+      });
+      return;
+    }
     element.classList.remove('has-photo');
     element.replaceChildren(document.createTextNode(initials));
-  }, { once: true });
+  });
   element.append(image);
 }
 
@@ -581,9 +644,21 @@ async function uploadAvatar(userId, blob) {
     contentType: 'image/jpeg',
     upsert: true
   });
-  if (error) throw new Error(`Profile photo upload failed: ${error.message}`);
+  if (error) {
+    console.error('Supabase profile photo upload failed.', { bucket: 'family-avatars', path, error });
+    throw new Error(`Profile photo upload failed: ${error.message}`);
+  }
+  signedAvatarUrlCache.delete(path);
   const { data } = supabase.storage.from('family-avatars').getPublicUrl(path);
-  return `${data.publicUrl}?t=${Date.now()}`;
+  if (!data?.publicUrl) {
+    console.error('Supabase did not return a public profile photo URL.', { bucket: 'family-avatars', path });
+    const signedUrl = await createSignedAvatarUrl(path);
+    if (!signedUrl) throw new Error('Profile photo uploaded, but Supabase could not provide a usable photo URL.');
+    return signedUrl;
+  }
+  const publicUrl = new URL(data.publicUrl);
+  publicUrl.searchParams.set('t', String(Date.now()));
+  return publicUrl.href;
 }
 
 function renderProfile() {
@@ -652,28 +727,48 @@ function openProfileDialog({ required = false } = {}) {
       try {
         if (selectedAvatarBlob) avatarUrl = await uploadAvatar(activeUser.id, selectedAvatarBlob);
       } catch (error) {
+        console.error('Profile photo could not be uploaded.', error);
         window.toast(error instanceof Error ? error.message : String(error));
         return;
       }
       if (user?.id !== activeUser.id) return;
-      const { data, error } = await supabase.from('user_profiles').upsert({
-        user_id: activeUser.id,
-        display_name: displayName,
-        avatar_url: avatarUrl,
-        phone: phone || null,
-        relationship,
-        birth_date: birthDate,
-        updated_at: new Date().toISOString()
-      }, { onConflict: 'user_id' })
-        .select('user_id,display_name,avatar_url,phone,relationship,birth_date,family_code,share_location,notification_sound')
-        .single();
-      if (error) {
-        window.toast(`Profile could not be saved: ${error.message}. Check that supabase/schema.sql has been applied.`);
+      let savedProfile;
+      try {
+        const { data, error } = await supabase.from('user_profiles').upsert({
+          user_id: activeUser.id,
+          display_name: displayName,
+          avatar_url: avatarUrl,
+          phone: phone || null,
+          relationship,
+          birth_date: birthDate,
+          updated_at: new Date().toISOString()
+        }, { onConflict: 'user_id' })
+          .select('user_id,display_name,avatar_url,phone,relationship,birth_date,family_code,share_location,notification_sound')
+          .single();
+        if (error) throw error;
+        if (!data) throw new Error('Supabase saved the profile but returned no profile row.');
+        savedProfile = data;
+      } catch (error) {
+        console.error('Supabase user_profiles update failed.', {
+          table: 'user_profiles',
+          userId: activeUser.id,
+          avatarIncluded: Boolean(avatarUrl),
+          error
+        });
+        const message = error instanceof Error ? error.message : String(error);
+        window.toast(`Profile could not be saved: ${message}. Check that supabase/schema.sql has been applied.`);
         return;
       }
       if (user?.id !== activeUser.id) return;
 
-      profile = data;
+      profile = savedProfile;
+      if (selectedAvatarBlob) {
+        const initialsToggle = document.getElementById('show-initials-toggle');
+        if (initialsToggle?.checked) {
+          initialsToggle.checked = false;
+          initialsToggle.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }
       let avatarCleanupMessage = '';
       if (removeAvatar) {
         const { error: removeError } = await supabase.storage.from('family-avatars').remove([`${activeUser.id}/avatar.jpg`]);
@@ -681,6 +776,9 @@ function openProfileDialog({ required = false } = {}) {
       }
       profilePromptUserId = null;
       renderProfile();
+      renderFamilyMembers();
+      renderFamilyLocations();
+      renderFamilyMessages();
       close();
       if (getLocationTrackingPreference(activeUser.id)) startLocationTracking();
       await loadProfile({ promptOnMissing: false, preserveOnError: true });
@@ -933,6 +1031,30 @@ async function ensureLiveMap() {
       .then(([leafletModule]) => {
         leaflet = leafletModule.default;
         liveMap = leaflet.map('live-map', { zoomControl: true, preferCanvas: true }).setView([0, 0], 2);
+        liveMap.getContainer().addEventListener('error', event => {
+          const image = event.target;
+          if (!(image instanceof HTMLImageElement)
+            || !image.closest('.family-map-pin')) return;
+          if (image.dataset.signedFallback === 'active') {
+            const marker = image.closest('.family-map-pin');
+            image.remove();
+            marker.textContent = marker.dataset.initials || 'FG';
+            return;
+          }
+          if (image.dataset.signedFallback) return;
+          image.dataset.signedFallback = 'pending';
+          void getSignedAvatarUrl(image.src).then(signedUrl => {
+            if (!image.isConnected) return;
+            if (signedUrl && signedUrl !== image.src) {
+              image.dataset.signedFallback = 'active';
+              image.src = signedUrl;
+            } else {
+              const marker = image.closest('.family-map-pin');
+              image.remove();
+              if (marker) marker.textContent = marker.dataset.initials || 'FG';
+            }
+          });
+        }, true);
         leaflet.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
           maxZoom: 19,
           attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
@@ -951,6 +1073,7 @@ async function ensureLiveMap() {
 function addFamilyLocationMarker(member, location) {
   const markerElement = document.createElement('span');
   markerElement.className = `family-map-pin${member.user_id === user?.id ? ' is-self' : ''}`;
+  markerElement.dataset.initials = initialsFor(member.display_name);
   renderAvatar(markerElement, member.display_name, member.avatar_url);
   const marker = leaflet.marker([Number(location.latitude), Number(location.longitude)], {
     title: member.display_name,
